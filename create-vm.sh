@@ -48,7 +48,7 @@ msg_ok()   { echo -e "${C_OK}✔${C_RESET} $*"; }
 msg_warn() { echo -e "${C_WARN}⚠${C_RESET} $*"; }
 msg_err()  { echo -e "${C_ERR}✖${C_RESET} $*" >&2; }
 
-SCRIPT_BUILD="2026-12-12-v2"
+SCRIPT_BUILD="2026-12-12-v4"
 echo -e "${C_STEP}ComfyUI-Proxmox create-vm.sh – Build ${SCRIPT_BUILD}${C_RESET}"
 echo -e "${C_STEP}Wenn hier NICHT 'Build ${SCRIPT_BUILD}' steht, führst du eine alte Kopie aus!${C_RESET}"
 echo -e "${C_STEP}Log: /var/log/comfyui-create-vm-<VMID>.log (wird nach Feststehen der VMID angelegt)${C_RESET}"
@@ -148,7 +148,7 @@ sniff_dhcp_offer() {
   raw="$(timeout "$secs" tcpdump -i "$dev" -n -l -v -c 40 \
       "ether host ${mac} and (udp port 67 or udp port 68)" 2>/dev/null || true)"
   DHCP_PACKETS="$(echo "$raw" | grep -c . || true)"
-  ip="$(echo "$raw" | grep -oiE '(your address|yiaddr)[ :=]+[0-9]+(\.[0-9]+){3}' \
+  ip="$(echo "$raw" | grep -oiE '(your[- ]?address|your[- ]?ip|yiaddr)[ :=]+[0-9]+(\.[0-9]+){3}' \
       | grep -oE '[0-9]+(\.[0-9]+){3}' \
       | grep -vE '^(0\.|127\.|169\.254\.)' | head -1 || true)"
   if [ -n "$ip" ] && valid_ipv4 "$ip"; then
@@ -614,11 +614,62 @@ command -v bridge >/dev/null 2>&1 || msg_warn "'bridge' (iproute2) fehlt – FDB
 msg_ok "Läuft auf einem Proxmox-Host."
 
 # ----------------------------------------------------------------------------
+# RAM-Helfer (werden auch beim Start-Fallback in Schritt 6 gebraucht)
+# ----------------------------------------------------------------------------
+# Liest einen Wert aus /proc/meminfo in MB. Robust gegen fehlende Keys:
+# gibt immer eine ganze Zahl zurück (0 bei Problemen), nie eine leere Zeile -
+# sonst würden die Arithmetik-Blöcke unter 'set -e' abbrechen.
+meminfo_mb() {
+  local key="$1" kb
+  kb="$(awk -v k="${key}:" '$1 == k { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+  case "${kb:-}" in
+    ''|*[!0-9]*) echo 0 ;;
+    *) echo $(( kb / 1024 )) ;;
+  esac
+}
+
+# Wie viel RAM darf eine NEUE VM bekommen, ohne dass 'qm start' mit
+# "cannot set up guest memory 'pc.ram': Cannot allocate memory" scheitert?
+# Basis ist MemAvailable (nicht MemFree: der Page-Cache ist wiederverwendbar)
+# minus einer Host-Reserve. Bei overcommit_memory=2 zählt zusätzlich das
+# freie Commit-Limit, sonst scheitert mmap trotz freiem Page-Cache.
+host_memory_fit_mb() {
+  local avail reserve overcommit commit_limit committed commit_free fit
+  avail="$(meminfo_mb MemAvailable)"
+  [ "$avail" -gt 0 ] || avail="$(meminfo_mb MemFree)"
+  reserve="${MEM_RESERVE_MB:-2048}"
+  case "$reserve" in ''|*[!0-9]*) reserve=2048 ;; esac
+  overcommit="$(cat /proc/sys/vm/overcommit_memory 2>/dev/null || echo 0)"
+  if [ "$overcommit" = "2" ]; then
+    commit_limit="$(meminfo_mb CommitLimit)"
+    committed="$(meminfo_mb Committed_AS)"
+    commit_free=$(( commit_limit - committed ))
+    [ "$commit_free" -lt "$avail" ] && avail="$commit_free"
+  fi
+  fit=$(( avail - reserve ))
+  [ "$fit" -lt 0 ] && fit=0
+  # Auf 256 MB abrunden -> schöne, nachvollziehbare Werte statt 15871 MB.
+  echo $(( fit / 256 * 256 ))
+}
+
+print_ram_diagnostics() {
+  msg_info "RAM-Diagnose des Hosts:"
+  free -m 2>/dev/null | sed 's/^/  /' || true
+  echo "  overcommit_memory : $(cat /proc/sys/vm/overcommit_memory 2>/dev/null || echo '?')  (0=heuristisch, 1=immer, 2=nie)"
+  echo "  Laufende VMs      :"
+  qm list 2>/dev/null | sed 's/^/  /' || true
+  echo "  Top-RAM-Verbraucher auf dem Host:"
+  ps -eo rss=,comm= --sort=-rss 2>/dev/null | head -5 \
+    | awk '{printf "    %6d MB  %s\n", $1 / 1024, $2}' || true
+}
+
+# ----------------------------------------------------------------------------
 # Konfiguration - Standardwerte (per ENV-Variable überschreibbar)
 # ----------------------------------------------------------------------------
 VMID="${VMID:-}"
 VM_NAME="${VM_NAME:-comfyui}"
 MACHINE="${MACHINE:-q35}"               # q35 (modern, empfohlen) oder i440fx (Legacy)
+BIOS="${BIOS:-}"                        # leer = automatisch je OS (Ubuntu: ovmf, Debian: seabios)
 CORES="${CORES:-8}"
 MEMORY="${MEMORY:-16384}"               # MB (ComfyUI: unter 8 GB macht SDXL/Flux keinen Spaß)
 DISK_SIZE="${DISK_SIZE:-64}"            # GB (Modell-Dateien brauchen 5-40 GB pro Modell)
@@ -642,6 +693,15 @@ SNIFF_SECS="${SNIFF_SECS:-30}"                                       # Stufe 3: 
 SNIFF_PAUSE="${SNIFF_PAUSE:-10}"                                     # Stufe 3: Pause zwischen den Runden, Sekunden
 PCI_HOSTPCI="${PCI_HOSTPCI:-}"           # z.B. "01:00" -> GPU direkt bei Erstellung durchreichen
 NONINTERACTIVE="${NONINTERACTIVE:-}"     # 1 = Assistent überspringen, nur ENV-Variablen/Standardwerte nutzen
+SKIP_APP_INSTALL="${SKIP_APP_INSTALL:-0}" # 1 = nur VM anlegen/booten/SSH prüfen, ComfyUI nicht installieren (Testlauf)
+KEEP_ON_FAILURE="${KEEP_ON_FAILURE:-0}"   # 1 = unbrauchbare VM bei Abbruch NICHT automatisch löschen (Debuggen)
+INSTALL_SKIPPED=0
+MEM_RESERVE_MB="${MEM_RESERVE_MB:-2048}" # RAM, der für den Proxmox-Host reserviert bleibt
+MIN_MEMORY_MB="${MIN_MEMORY_MB:-2048}"   # kleinste VM-RAM-Größe, die automatisch gesetzt werden darf
+FORCE_MEMORY="${FORCE_MEMORY:-0}"        # 1 = RAM-Begrenzung überspringen (auf eigene Gefahr)
+# Beide Werte müssen ganze Zahlen sein, sonst bricht die Arithmetik weiter unten.
+case "$MEM_RESERVE_MB" in ''|*[!0-9]*) MEM_RESERVE_MB=2048 ;; esac
+case "$MIN_MEMORY_MB" in ''|*[!0-9]*) MIN_MEMORY_MB=2048 ;; esac
 
 # ----------------------------------------------------------------------------
 # Interaktiver Assistent (whiptail) - wie bei den Proxmox Community-Scripts
@@ -762,9 +822,46 @@ case "$MACHINE" in
   *) msg_err "Unbekannter MACHINE-Typ: ${MACHINE} (erlaubt: q35, i440fx)"; exit 1 ;;
 esac
 
+# Firmware automatisch je Image: Ubuntu-Cloud-Images sind UEFI-bootfähig,
+# die Debian-genericcloud-Images booten zuverlässig per BIOS/SeaBIOS.
+# (OVMF + Debian-genericcloud kann ohne ESP in einer Bootschleife enden.)
+if [ -z "$BIOS" ]; then
+  case "$OS_IMAGE" in
+    debian*) BIOS="seabios" ;;
+    *)       BIOS="ovmf" ;;
+  esac
+fi
+case "$BIOS" in
+  ovmf|seabios) ;;
+  *) msg_err "Unbekanntes BIOS: ${BIOS} (erlaubt: ovmf, seabios)"; exit 1 ;;
+esac
+
+# Numerische Eingaben validieren: whiptail-Inputboxen nehmen jeden String an.
+# Ohne diese Prüfung knallt z.B. "16 GB" erst tief in 'qm create' oder in der
+# Arithmetik - mit einer unverständlichen Fehlermeldung.
+validate_uint() {
+  local name="$1" val="${2:-}" min="$3"
+  case "$val" in
+    ''|*[!0-9]*) msg_err "${name} muss eine ganze Zahl sein (erhalten: '${val}')."; exit 1 ;;
+  esac
+  if [ "$val" -lt "$min" ]; then
+    msg_err "${name} muss mindestens ${min} sein (erhalten: ${val})."; exit 1
+  fi
+}
+validate_uint CORES "$CORES" 1
+validate_uint MEMORY "$MEMORY" 1024
+validate_uint DISK_SIZE "$DISK_SIZE" 16
+if [ "$DISK_SIZE" -lt 48 ]; then
+  msg_warn "DISK_SIZE=${DISK_SIZE} GB ist knapp: PyTorch/ComfyUI belegen ~15 GB, ein SDXL/Flux-Modell 7-24 GB."
+  msg_warn "Empfohlen: >= 64 GB. Später erweiterbar mit: qm resize ${VMID:-<VMID>} scsi0 +20G"
+fi
+
 if [ -z "$VMID" ]; then
   VMID="$(pvesh get /cluster/nextid)"
 fi
+case "${VMID:-}" in
+  ''|*[!0-9]*) msg_err "VMID muss eine ganze Zahl sein (erhalten: '${VMID}')."; exit 1 ;;
+esac
 # VM- und CT-IDs teilen sich einen Namespace: Auch eine LXC mit dieser ID
 # blockiert die VM-Erstellung (Live-Fall: CT 113 "comfyui" existierte bereits).
 if qm status "$VMID" >/dev/null 2>&1 || pct status "$VMID" >/dev/null 2>&1; then
@@ -791,13 +888,112 @@ mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
 # shellcheck disable=SC2094
 exec > >(tee -a "$LOG_FILE") 2>&1
 msg_info "Log-Datei: ${LOG_FILE}"
-msg_info "Effektive Konfiguration: VMID=${VMID} NAME=${VM_NAME} MACHINE=${MACHINE} OS=${OS_IMAGE} CORES=${CORES} MEM=${MEMORY} DISK=${DISK_SIZE}G STORAGE=${STORAGE} BRIDGE=${BRIDGE} NET=${NET_MODEL} IPCONFIG=${IPCONFIG}"
+
+# ----------------------------------------------------------------------------
+# RAM-Preflight (Live-Bug 2026-11-11, ProxSmartHome)
+# ----------------------------------------------------------------------------
+# QEMU allokiert den kompletten Gast-RAM beim Start. Ist auf dem Host nicht
+# genug frei, scheitert 'qm start' mit Exit 255:
+#   kvm: cannot set up guest memory 'pc.ram': Cannot allocate memory
+# Der Default (16 GB) passt auf vielen kleinen Hosts nicht. Deshalb wird
+# MEMORY VOR dem Erstellen auf den tatsächlich verfügbaren RAM begrenzt -
+# analog zum bereits vorhandenen vCPU-Limit. Mit FORCE_MEMORY=1 abschaltbar.
+HOST_MEM_TOTAL_MB="$(meminfo_mb MemTotal)"
+HOST_MEM_AVAIL_MB="$(meminfo_mb MemAvailable)"
+HOST_SWAP_FREE_MB="$(meminfo_mb SwapFree)"
+MEM_FIT_MB="$(host_memory_fit_mb)"
+
+if [ "$FORCE_MEMORY" != "1" ] && [ "$HOST_MEM_TOTAL_MB" -gt 0 ]; then
+  msg_info "Host-RAM: ${HOST_MEM_TOTAL_MB} MB gesamt, ${HOST_MEM_AVAIL_MB} MB verfügbar, ${HOST_SWAP_FREE_MB} MB Swap frei."
+  if [ "$MEMORY" -gt "$MEM_FIT_MB" ]; then
+    if [ "$MEM_FIT_MB" -lt "$MIN_MEMORY_MB" ]; then
+      msg_err "Zu wenig freier Host-RAM für eine sinnvolle VM:"
+      msg_err "  verfügbar: ${HOST_MEM_AVAIL_MB} MB | Host-Reserve: ${MEM_RESERVE_MB} MB | nutzbar: ${MEM_FIT_MB} MB | Minimum: ${MIN_MEMORY_MB} MB"
+      print_ram_diagnostics
+      # Realistischer Testwert: so viel, wie mit kleinerer Host-Reserve übrig
+      # bliebe - mindestens 1 GB, damit überhaupt ein Boot möglich ist.
+      TEST_MB=$(( (HOST_MEM_AVAIL_MB - 512) / 256 * 256 ))
+      [ "$TEST_MB" -lt 1024 ] && TEST_MB=1024
+      msg_err "Optionen:"
+      msg_err "  1) Andere VMs stoppen:  qm list   ->   qm shutdown <VMID>"
+      msg_err "  2) Host-Speicher prüfen: free -m; swapon --show"
+      msg_err "  3) Nur den Ablauf testen (wenig RAM, Installation überspringen):"
+      msg_err "     FORCE_MEMORY=1 MEMORY=${TEST_MB} SKIP_APP_INSTALL=1 \\"
+      msg_err "       bash -c \"\$(curl -fsSL ${INSTALL_SCRIPT_URL%/install.sh}/create-vm.sh)\""
+      msg_err "     -> VM anlegen + booten + SSH prüfen. Danach bei Bedarf:"
+      msg_err "        qm set ${VMID:-<VMID>} --memory <MB>; dann install.sh in der VM starten"
+      msg_err "  4) Bewusst mit ${MEMORY} MB erzwingen (qm start scheitert voraussichtlich):"
+      msg_err "     FORCE_MEMORY=1 MEMORY=${MEMORY} bash -c \"\$(curl -fsSL ${INSTALL_SCRIPT_URL%/install.sh}/create-vm.sh)\""
+      exit 1
+    fi
+    msg_warn "Nur ${HOST_MEM_AVAIL_MB} MB RAM verfügbar - ${MEMORY} MB würden beim Start mit 'Cannot allocate memory' scheitern."
+    msg_warn "=> Begrenze MEMORY automatisch auf ${MEM_FIT_MB} MB (Host-Reserve: ${MEM_RESERVE_MB} MB)."
+    MEMORY="$MEM_FIT_MB"
+  fi
+  if [ "$MEMORY" -lt 8192 ]; then
+    if [ "${SKIP_APP_INSTALL:-0}" = "1" ]; then
+      msg_info "Testlauf (SKIP_APP_INSTALL=1): ${MEMORY} MB reichen für VM/Boot/SSH - ComfyUI selbst braucht >= 8 GB."
+    else
+      msg_warn "Mit ${MEMORY} MB RAM ist ComfyUI stark eingeschränkt (SD 1.5/CPU okay, SDXL/Flux brauchen >= 12-16 GB)."
+      msg_warn "Mehr RAM: andere VMs stoppen oder den Host aufrüsten. Später anpassbar mit: qm set ${VMID} --memory <MB>"
+    fi
+  fi
+elif [ "$FORCE_MEMORY" = "1" ]; then
+  msg_warn "FORCE_MEMORY=1: RAM-Begrenzung übersprungen - 'qm start' kann an fehlendem Host-RAM scheitern."
+else
+  msg_warn "Host-RAM konnte nicht aus /proc/meminfo gelesen werden - keine automatische RAM-Begrenzung."
+fi
+
+msg_info "Effektive Konfiguration: VMID=${VMID} NAME=${VM_NAME} MACHINE=${MACHINE} BIOS=${BIOS} OS=${OS_IMAGE} CORES=${CORES} MEM=${MEMORY} DISK=${DISK_SIZE}G STORAGE=${STORAGE} BRIDGE=${BRIDGE} NET=${NET_MODEL} IPCONFIG=${IPCONFIG}"
 
 # Später Preflight: Storage + Bridge existieren wirklich?
+if ! pvesm status 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$STORAGE"; then
+  # Auf Hosts ohne LVM-Thin gibt es kein 'local-lvm'. Statt hart abzubrechen,
+  # automatisch den ersten aktiven Storage mit Content-Type 'images' nehmen -
+  # aber nur, wenn der Nutzer den Default nicht selbst überschrieben hat.
+  if [ "$STORAGE" = "local-lvm" ]; then
+    AUTO_STORAGE="$(pvesm status --content images 2>/dev/null | awk 'NR>1 && $3=="active" {print $1; exit}')"
+    if [ -n "${AUTO_STORAGE:-}" ]; then
+      msg_warn "Storage 'local-lvm' existiert nicht - verwende automatisch '${AUTO_STORAGE}' (Content: images)."
+      STORAGE="$AUTO_STORAGE"
+    fi
+  fi
+fi
 if ! pvesm status 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$STORAGE"; then
   msg_err "Storage '${STORAGE}' existiert nicht (pvesm status). Verfügbare Storages:"
   pvesm status 2>/dev/null || true
   exit 1
+fi
+# Platzprüfung: 'qm create' würde bei zu kleinem Storage erst nach dem
+# Image-Import mit einer kryptischen Meldung abbrechen. Spalte 5 von
+# 'pvesm status' ist "Available" in KB.
+STORAGE_AVAIL_KB="$(pvesm status 2>/dev/null | awk -v s="$STORAGE" '$1==s {print $5; exit}')"
+case "${STORAGE_AVAIL_KB:-}" in
+  ''|*[!0-9]*) : ;;
+  *)
+    NEEDED_KB=$(( (DISK_SIZE + 8) * 1024 * 1024 ))
+    if [ "$STORAGE_AVAIL_KB" -lt "$NEEDED_KB" ]; then
+      msg_warn "Storage ${STORAGE}: nur $((STORAGE_AVAIL_KB / 1024 / 1024)) GB frei, empfohlen $((NEEDED_KB / 1024 / 1024)) GB (Disk ${DISK_SIZE} GB + Reserve)."
+      if [ "$STORAGE_AVAIL_KB" -lt $(( DISK_SIZE * 1024 * 1024 )) ]; then
+        msg_err "Zu wenig Platz auf '${STORAGE}' für eine ${DISK_SIZE}-GB-Disk. Abbruch, bevor Daten angelegt werden."
+        msg_err "  Anderen Storage wählen (STORAGE=<id>) oder Platz schaffen."
+        exit 1
+      fi
+    fi
+    ;;
+esac
+if [ ! -e "/sys/class/net/${BRIDGE}" ]; then
+  # Analog zum Storage: fehlt der Default vmbr0, automatisch die erste
+  # vorhandene vmbr*-Bridge nehmen (z. B. bei umbenannter Bridge).
+  if [ "$BRIDGE" = "vmbr0" ]; then
+    for _br in /sys/class/net/vmbr*; do
+      [ -e "$_br" ] || continue
+      AUTO_BRIDGE="$(basename "$_br")"
+      msg_warn "Bridge 'vmbr0' existiert nicht - verwende automatisch '${AUTO_BRIDGE}'."
+      BRIDGE="$AUTO_BRIDGE"
+      break
+    done
+  fi
 fi
 if [ ! -e "/sys/class/net/${BRIDGE}" ]; then
   msg_err "Bridge '${BRIDGE}' existiert nicht (/sys/class/net). Vorhanden:"
@@ -873,6 +1069,8 @@ case "$OS_IMAGE" in
     exit 1
     ;;
 esac
+
+msg_info "Firmware: ${BIOS} (Maschine: ${MACHINE})."
 IMG_FILE="${IMG_URL##*/}"
 CACHE_DIR="/var/lib/vz/template/comfyui-cache"
 mkdir -p "$CACHE_DIR"
@@ -968,8 +1166,7 @@ step 5 "VM erstellen"
 CREATE_ARGS=(
   --name "$VM_NAME"
   --machine "$MACHINE"
-  --bios ovmf
-  --efidisk0 "${STORAGE}:0,pre-enrolled-keys=0"
+  --bios "$BIOS"
   --cores "$CORES"
   --memory "$MEMORY"
   --cpu host
@@ -988,6 +1185,10 @@ CREATE_ARGS=(
   --ipconfig0 "$IPCONFIG"
 )
 
+if [ "$BIOS" = "ovmf" ]; then
+  CREATE_ARGS+=(--efidisk0 "${STORAGE}:0,pre-enrolled-keys=0")
+fi
+
 if [ -n "$PCI_HOSTPCI" ]; then
   CREATE_ARGS+=(--hostpci0 "${PCI_HOSTPCI},pcie=1,x-vga=1")
   msg_info "GPU ${PCI_HOSTPCI} wird direkt bei der Erstellung durchgereicht."
@@ -995,10 +1196,10 @@ fi
 
 qm create "$VMID" "${CREATE_ARGS[@]}"
 qm resize "$VMID" scsi0 "${DISK_SIZE}G" >/dev/null || {
-  msg_err "qm resize auf ${DISK_SIZE}G fehlgeschlagen - DISK_SIZE muss größer als das Cloud-Image sein (mind. 10 GB empfohlen, Default 64). VM ${VMID} wurde erstellt, aber nicht vorbereitet/gestartet."
+  msg_err "qm resize auf ${DISK_SIZE}G fehlgeschlagen - DISK_SIZE muss groesser als das Cloud-Image sein (mind. 10 GB empfohlen, Default 64). VM ${VMID} wurde erstellt, aber nicht vorbereitet/gestartet."
   exit 1
 }
-msg_ok "VM ${VMID} erstellt (${MACHINE} + OVMF/UEFI, ${DISK_SIZE}G Disk)."
+msg_ok "VM ${VMID} erstellt (${MACHINE} + ${BIOS}, ${DISK_SIZE}G Disk)."
 
 # ----------------------------------------------------------------------------
 # Schritt 5b: Image direkt vorbereiten (UNABHÄNGIG von cloud-init!)
@@ -1026,6 +1227,145 @@ find_free_nbd() {
       return 0
     fi
   done
+  return 1
+}
+
+# Schreibt einen SHA-512-Hash direkt in <mnt>/etc/shadow (Feld 2 der root-Zeile).
+# Bewusst PAM-frei: 'chpasswd --root' startet im Gast-chroot die komplette
+# PAM-/NSS-Kette und scheitert dort mit "Authentication token manipulation
+# error" (Live-Fall 2026-11-11). Ein direkter Shadow-Eintrag funktioniert in
+# jedem Cloud-Image, ohne /proc, /dev oder pam_unix.
+set_root_password() {
+  local mnt="$1" pass="$2" shadow="$1/etc/shadow" hash="" tmp
+  [ -f "$shadow" ] || { msg_err "Kein ${shadow} gefunden - Image unerwartet aufgebaut."; return 1; }
+
+  if command -v openssl >/dev/null 2>&1; then
+    hash="$(openssl passwd -6 "$pass" 2>/dev/null || true)"
+  fi
+  if [ -z "$hash" ] && command -v python3 >/dev/null 2>&1; then
+    # python3-crypt gibt es nur bis 3.12 - als optionaler Zweitweg.
+    hash="$(python3 -c 'import crypt,sys; print(crypt.crypt(sys.argv[1], crypt.mksalt(crypt.METHOD_SHA512)))' "$pass" 2>/dev/null || true)"
+  fi
+
+  if [ -z "$hash" ]; then
+    # Letzter Ausweg: PAM-Weg, aber mit /dev/null im chroot (häufigste Ursache).
+    msg_warn "Kein Hash-Tool (openssl/python3) verfügbar - versuche chpasswd im chroot..."
+    mkdir -p "$mnt/dev"
+    [ -e "$mnt/dev/null" ] || { : > "$mnt/dev/null"; chmod 666 "$mnt/dev/null"; }
+    if echo "root:${pass}" | chpasswd --root "$mnt" 2>/dev/null; then
+      msg_ok "Root-Passwort per chpasswd gesetzt (Fallback)."
+      return 0
+    fi
+    msg_err "Auch der chpasswd-Fallback ist gescheitert."
+    return 1
+  fi
+
+  tmp="$(mktemp "${shadow}.XXXXXX" 2>/dev/null)" || { msg_err "Temp-Datei in $mnt/etc nicht anlegbar."; return 1; }
+  if ! awk -v h="$hash" '
+      BEGIN { FS=OFS=":"; found=0 }
+      $1=="root" { $2=h; found=1 }
+      { print }
+      END { exit (found ? 0 : 1) }
+    ' "$shadow" > "$tmp"; then
+    rm -f "$tmp"
+    msg_err "root-Zeile in /etc/shadow nicht gefunden."
+    return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  chown 0:0 "$tmp" 2>/dev/null || true
+  if ! mv -f "$tmp" "$shadow"; then
+    rm -f "$tmp"
+    msg_err "Konnte /etc/shadow nicht ersetzen."
+    return 1
+  fi
+  msg_ok "Root-Passwort gesetzt (SHA-512 direkt in /etc/shadow, PAM-frei)."
+  return 0
+}
+
+# Vergrößert die Root-Partition auf die volle Disk-Größe (VOR dem Mount).
+# Nötig, weil cloud-init im Image deaktiviert ist: cloud-init macht sonst beim
+# ersten Boot growpart+resize2fs. Ohne das bleibt die Partition auf der
+# Cloud-Image-Größe (~3,3 GB), obwohl die Disk 32-64 GB hat -> apt bricht beim
+# Installieren ab mit "No space left on device" (Live-Fall 2026-11-11, VM 101).
+grow_partition_to_disk() {
+  local dev="$1" part="$2" pnum sec disk_bytes start sectors end_bytes free_mb new_bytes
+  pnum="$(cat "/sys/class/block/$(basename "$part")/partition" 2>/dev/null || true)"
+  [ -n "${pnum:-}" ] || { msg_warn "Partitionsnummer von ${part} unbekannt - überspringe Vergrößerung."; return 0; }
+  sec="$(blockdev --getss "$dev" 2>/dev/null || echo 512)"
+  disk_bytes="$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)"
+  start="$(cat "/sys/class/block/$(basename "$part")/start" 2>/dev/null || echo 0)"
+  sectors="$(cat "/sys/class/block/$(basename "$part")/size" 2>/dev/null || echo 0)"
+  [ "$disk_bytes" -gt 0 ] || { msg_warn "Disk-Größe von ${dev} nicht lesbar - überspringe Vergrößerung."; return 0; }
+  end_bytes=$(( (start + sectors) * sec ))
+  free_mb=$(( (disk_bytes - end_bytes) / 1048576 ))
+  if [ "$free_mb" -lt 1024 ]; then
+    msg_info "Root-Partition füllt die Disk bereits (Rest: ${free_mb} MB) - kein Grow nötig."
+    return 0
+  fi
+
+  msg_info "Root-Partition liegt auf einem ${free_mb} MB kleinen Teil der Disk - vergrößere sie..."
+
+  # 1) GPT-Backup-Header ans neue Disk-Ende schieben, sonst verweigert sfdisk
+  #    die Änderung ("GPT PMBR size mismatch") bzw. die Tabelle wird korrupt.
+  if [ "$(blkid -o value -s PTTYPE "$dev" 2>/dev/null || true)" = "gpt" ]; then
+    if command -v sgdisk >/dev/null 2>&1; then
+      sgdisk -e "$dev" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # 2) Partition bis zum Ende erweitern. growpart kann das am saubersten,
+  #    ist auf Proxmox aber nicht immer installiert -> sfdisk als Standardweg.
+  if command -v growpart >/dev/null 2>&1 && growpart "$dev" "$pnum" >/dev/null 2>&1; then
+    : # erledigt
+  else
+    # ", +" = Start unverändert, Größe bis zum Ende der Disk
+    if ! echo ", +" | sfdisk -N "$pnum" -f "$dev" >/dev/null 2>&1; then
+      msg_warn "Partition konnte nicht vergrößert werden (sfdisk)."
+      msg_warn "Manuell in der VM: sudo growpart /dev/sda 1 && sudo resize2fs /dev/sda1"
+      return 1
+    fi
+  fi
+
+  # 3) Kernel die neue Größe bekannt machen (bei gemounteten Disks via partx)
+  partprobe "$dev" >/dev/null 2>&1 || true
+  partx -u "$dev" >/dev/null 2>&1 || true
+  for _g in 1 2 3 4 5; do
+    new_bytes="$(blockdev --getsize64 "$part" 2>/dev/null || echo 0)"
+    [ "$new_bytes" -gt "$(( sectors * sec ))" ] && break
+    sleep 1
+    partx -u "$dev" >/dev/null 2>&1 || true
+  done
+  if [ "${new_bytes:-0}" -le "$(( sectors * sec ))" ]; then
+    msg_warn "Kernel meldet die neue Partitionsgröße nicht - Dateisystem wird gleich trotzdem versucht."
+  fi
+  msg_ok "Partition ${pnum} vergrößert ($(( (new_bytes + 1048575) / 1048576 )) MB)."
+  return 0
+}
+
+# Zieht das Dateisystem auf die neue Partitionsgröße nach (nach dem Mount,
+# ext4 kann das online; xfs nur gemountet via xfs_growfs).
+resize_root_filesystem() {
+  local part="$1" mnt="$2" before after
+  before="$(df -Pm "$mnt" 2>/dev/null | awk 'NR==2{print $2}')"
+  if [ "${before:-0}" -ge 20000 ]; then
+    msg_ok "Dateisystem: ${before} MB nutzbar."
+    return 0
+  fi
+  msg_info "Vergrößere Dateisystem (aktuell ${before:-?} MB nutzbar)..."
+  resize2fs "$part" >/dev/null 2>&1 || true
+  after="$(df -Pm "$mnt" 2>/dev/null | awk 'NR==2{print $2}')"
+  if [ "${after:-0}" -le "${before:-0}" ] && command -v xfs_growfs >/dev/null 2>&1; then
+    xfs_growfs "$mnt" >/dev/null 2>&1 || true
+    after="$(df -Pm "$mnt" 2>/dev/null | awk 'NR==2{print $2}')"
+  fi
+  if [ "${after:-0}" -gt "${before:-0}" ]; then
+    msg_ok "Dateisystem vergrößert: ${before} -> ${after} MB nutzbar."
+    return 0
+  fi
+  # Wichtig: NICHT stillschweigend weitermachen - die Installation würde nach
+  # ~10 Minuten apt-Lauf mit "No space left on device" abbrechen.
+  msg_err "Dateisystem blieb bei ${before:-?} MB - die Installation würde an Platzmangel scheitern."
+  msg_err "Manuell beheben: qm terminal <VMID> -> growpart /dev/sda 1 && resize2fs /dev/sda1"
   return 1
 }
 
@@ -1063,9 +1403,35 @@ except Exception:
 
   mkdir -p "$mnt"
   part=""
+  # Root-Partition VOR dem Mount auf die Disk-Größe wachsen lassen. cloud-init
+  # ist im Image deaktiviert und würde das sonst beim ersten Boot erledigen -
+  # ohne Grow bleibt das Dateisystem bei ~3,3 GB und apt scheitert mit
+  # "No space left on device" (Live-Fall 2026-11-11, VM 101).
+  _root_candidate=""
+  for p in $(ls "${nbd_dev}"p* 2>/dev/null || true); do
+    [ -b "$p" ] || continue
+    if blkid -o value -s TYPE "$p" 2>/dev/null | grep -qE '^(ext[234]|xfs)$'; then
+      _root_candidate="$p"
+    fi
+  done
+  if [ -n "$_root_candidate" ]; then
+    if ! grow_partition_to_disk "$nbd_dev" "$_root_candidate"; then
+      msg_err "Ohne vergrößerte Root-Partition würde die Installation an fehlendem Platz scheitern."
+      umount "$mnt" 2>/dev/null || true
+      qemu-nbd -d "$nbd_dev" >/dev/null 2>&1 || true
+      return 1
+    fi
+  else
+    msg_warn "Keine ext4/xfs-Partition gefunden (LVM-Image?) - überspringe Partitions-Grow."
+  fi
   # Alle Partitionen dynamisch aufzählen statt starrer p1/p2/p3-Liste (je nach Image
   # liegt root anders). Whole-Disk als letzter Fallback.
   _parts="$(ls "${nbd_dev}"p* 2>/dev/null || true)"
+  # Die zuvor vergrößerte Partition zuerst probieren (bei Images mit separater
+  # /boot-Partition wäre "erste ext4-Partition" sonst die falsche).
+  if [ -n "${_root_candidate:-}" ]; then
+    _parts="${_root_candidate} ${_parts}"
+  fi
   # shellcheck disable=SC2086
   for p in $_parts "$nbd_dev"; do
     [ -b "$p" ] || continue
@@ -1087,9 +1453,23 @@ except Exception:
   fi
   msg_ok "Root-Partition gemountet: ${part}"
 
+  # Dateisystem (ext4 online / xfs) auf die neue Partitionsgröße nachziehen.
+  if ! resize_root_filesystem "$part" "$mnt"; then
+    umount "$mnt" 2>/dev/null || true
+    qemu-nbd -d "$nbd_dev" >/dev/null 2>&1 || true
+    return 1
+  fi
+
   # 1) Root-Passwort direkt setzen (das aus der Zusammenfassung, später per 'passwd' änderbar)
-  echo "root:${CONSOLE_PASSWORD}" | chpasswd --root "$mnt" \
-    || { msg_err "chpasswd fehlgeschlagen"; umount "$mnt"; qemu-nbd -d "$nbd_dev" >/dev/null 2>&1; return 1; }
+  # KEIN 'chpasswd --root': das startet im Gast-chroot die komplette PAM-Kette
+  # (pam_unix -> /proc, /dev, NSS, Schreibrechte auf /etc/shadow) und scheitert
+  # auf Proxmox-Hosts reproduzierbar mit:
+  #   chpasswd: (user root) pam_chauthtok() failed, error:
+  #   Authentication token manipulation error
+  # Stattdessen den SHA-512-Hash direkt in /etc/shadow schreiben - PAM-frei,
+  # funktioniert in jedem Cloud-Image (Live-Fall 2026-11-11, VM 101).
+  set_root_password "$mnt" "$CONSOLE_PASSWORD" \
+    || { msg_err "Root-Passwort konnte nicht gesetzt werden (/etc/shadow nicht beschreibbar?)"; umount "$mnt"; qemu-nbd -d "$nbd_dev" >/dev/null 2>&1; return 1; }
 
   # 2) SSH-Key für root hinterlegen
   mkdir -p "$mnt/root/.ssh"
@@ -1162,91 +1542,32 @@ EOF
   rm -f "$mnt/etc/network/interfaces.d/50-cloud-init.cfg" 2>/dev/null || true
   rm -f "$mnt/etc/netplan/"*.yaml "$mnt/etc/netplan/"*.yml 2>/dev/null || true
 
+  # 4b) DNS-Fallback: Ohne netplan/cloud-init schreibt bei reinem
+  # systemd-networkd niemand /etc/resolv.conf (das macht sonst nur
+  # systemd-resolved). Ist der Symlink auf resolved vorhanden, bleibt er;
+  # sonst statische Nameserver setzen - sonst scheitern apt/curl im Gast.
+  if [ -L "$mnt/etc/resolv.conf" ] && readlink "$mnt/etc/resolv.conf" 2>/dev/null | grep -q 'systemd/resolve'; then
+    : # systemd-resolved verwaltet resolv.conf - nichts anfassen
+  else
+    rm -f "$mnt/etc/resolv.conf"
+    printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > "$mnt/etc/resolv.conf"
+  fi
+
   # 5) Hostname + cloud-init deaktivieren (damit es nichts überschreibt)
   echo "$VM_NAME" > "$mnt/etc/hostname"
+  # machine-id zurücksetzen: sonst haben alle VMs aus demselben Cloud-Image
+  # dieselbe ID (DHCPv6-DUID, journald, systemd) -> Lease-/Log-Kollisionen.
+  : > "$mnt/etc/machine-id" 2>/dev/null || true
+  rm -f "$mnt/var/lib/dbus/machine-id" 2>/dev/null || true
+  # /etc/hosts an den neuen Hostnamen anpassen (127.0.1.1-Zeile ersetzen).
+  touch "$mnt/etc/hosts"
+  grep -vE '^127\.0\.1\.1[[:space:]]' "$mnt/etc/hosts" > "$mnt/etc/hosts.comfyui.tmp" 2>/dev/null || true
+  printf '127.0.1.1 %s\n' "$VM_NAME" >> "$mnt/etc/hosts.comfyui.tmp"
+  mv "$mnt/etc/hosts.comfyui.tmp" "$mnt/etc/hosts"
   mkdir -p "$mnt/etc/cloud"
   touch "$mnt/etc/cloud/cloud-init.disabled"
 
-  # 5b) Root-Partition auf die echte Disk-Größe wachsen lassen (First Boot):
-  # qm resize vergrößert nur das Volume (z.B. 3,5 GB Image -> 64 GB), die
-  # Partition+FS im Gast bleiben klein - cloud-init (growpart) ist deaktiviert,
-  # also übernimmt diese Unit das Wachsen. Läuft VOR sshd, damit der Installer
-  # (Torch-Download ~10 GB) nicht in eine 3,5-GB-Rootplatte läuft.
-  cat > "$mnt/usr/local/sbin/comfyui-grow-root.sh" <<'EOF'
-#!/bin/sh
-# Wächst Root-Partition + Dateisystem auf die Volume-Größe (qm resize).
-# Ergebnis landet in /var/log/comfyui-grow-root.log. One-shot per Marker-Datei.
-set -u
-exec >>/var/log/comfyui-grow-root.log 2>&1
-echo "comfyui-grow-root: Start"
-SRC="$(findmnt -no SOURCE / 2>/dev/null | head -n1)"
-case "$SRC" in
-  /dev/*) ;;
-  *) echo "Kein Block-Device als Root ($SRC) - nichts zu tun."; exit 0 ;;
-esac
-DISK="$(lsblk -no PKNAME "$SRC" 2>/dev/null | head -n1)"
-PART="$(cat "/sys/class/block/$(basename "$SRC")/partition" 2>/dev/null || true)"
-if [ -z "$DISK" ] || [ -z "$PART" ]; then
-  echo "Disk/Partition nicht ermittelbar (dev=$SRC disk=$DISK part=$PART) - beim nächsten Boot neuer Versuch."
-  exit 0
-fi
-echo "Root: $SRC auf /dev/$DISK Partition $PART"
-if ! command -v growpart >/dev/null 2>&1; then
-  export DEBIAN_FRONTEND=noninteractive
-  i=0
-  while [ "$i" -lt 5 ]; do
-    if apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq -o DPkg::Lock::Timeout=120 cloud-guest-utils >/dev/null 2>&1; then
-      break
-    fi
-    i=$((i + 1))
-    sleep 10
-  done
-fi
-GROWN=0
-if command -v growpart >/dev/null 2>&1; then
-  growpart "/dev/$DISK" "$PART" || echo "growpart: NOCHANGE oder Fehler (Partition schon groß?)"
-  partx -u "/dev/$DISK" >/dev/null 2>&1 || partprobe "/dev/$DISK" >/dev/null 2>&1 || true
-  GROWN=1
-else
-  echo "growpart nicht verfügbar/installierbar - kein Done-Marker, nächster Boot versucht es erneut."
-fi
-FSTYPE="$(blkid -o value -s TYPE "$SRC" 2>/dev/null || true)"
-case "$FSTYPE" in
-  ext2|ext3|ext4) resize2fs "$SRC" || echo "resize2fs fehlgeschlagen" ;;
-  xfs)  command -v xfs_growfs >/dev/null 2>&1 && xfs_growfs / >/dev/null 2>&1 || echo "xfs_growfs fehlt/fehlgeschlagen" ;;
-  btrfs) command -v btrfs >/dev/null 2>&1 && btrfs filesystem resize max "$SRC" >/dev/null 2>&1 || echo "btrfs-Resize fehlgeschlagen" ;;
-  *) echo "Unbekanntes Dateisystem '$FSTYPE' - kein Online-Resize versucht." ;;
-esac
-if [ "$GROWN" = "1" ]; then
-  touch /etc/comfyui-grow-root.done 2>/dev/null || true
-  systemctl disable comfyui-grow-root.service >/dev/null 2>&1 || true
-fi
-echo "comfyui-grow-root: fertig - $(df -h / 2>/dev/null | tail -1)"
-exit 0
-EOF
-  chmod 755 "$mnt/usr/local/sbin/comfyui-grow-root.sh"
-  cat > "$mnt/etc/systemd/system/comfyui-grow-root.service" <<'EOF'
-[Unit]
-Description=ComfyUI-VM: Root-Partition auf echte Disk-Größe wachsen (First Boot)
-After=local-fs.target network-online.target
-Before=ssh.service sshd.service
-Wants=network-online.target
-ConditionPathExists=!/etc/comfyui-grow-root.done
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/comfyui-grow-root.sh
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  mkdir -p "$mnt/etc/systemd/system/multi-user.target.wants"
-  ln -sf /etc/systemd/system/comfyui-grow-root.service \
-    "$mnt/etc/systemd/system/multi-user.target.wants/comfyui-grow-root.service" 2>/dev/null || true
-  msg_info "First-Boot-Growpart eingerichtet (Root wächst auf ${DISK_SIZE}G, vor SSH-Start)."
-
-  # 5c) qemu-guest-agent beim ersten Boot nachinstallieren: Cloud-Images
+  # 5b) qemu-guest-agent beim ersten Boot nachinstallieren: Cloud-Images
   # bringen ihn nicht mit, ohne ihn liefert 'qm guest cmd ... network-get-
   # interfaces' nichts und die IP-Erkennung bleibt auf ARP/Sniffing beschränkt
   # (Live-Fall: der Agent lief nie). Die Unit läuft bewusst NACH
@@ -1303,8 +1624,20 @@ if prepare_image; then
   msg_ok "Netzwerk über systemd-networkd aktiviert (${IPCONFIG}), cloud-init deaktiviert."
   msg_info "Geschriebene Netzconfig: /etc/systemd/network/89-comfyui.network (im Gast prüfen mit: cat /etc/systemd/network/89-comfyui.network; networkctl status)"
 else
-  msg_err "Image-Vorbereitung fehlgeschlagen - breche ab (VM wurde NICHT gestartet)."
-  msg_err "VM ${VMID} existiert bereits mit Disk - entweder beheben und starten (qm start ${VMID}) oder verwerfen: qm destroy ${VMID}"
+  msg_err "Image-Vorbereitung fehlgeschlagen - VM wurde NICHT gestartet."
+  # Eine VM, die nie gebootet hat und kein Passwort/Netzwerk hat, ist wertlos -
+  # sie belegt aber 3,5 GB+. Deshalb standardmäßig aufräumen, damit der nächste
+  # Lauf nicht an "VMID existiert bereits" oder vollem Storage scheitert.
+  if [ "${KEEP_ON_FAILURE:-0}" = "1" ]; then
+    msg_warn "KEEP_ON_FAILURE=1: VM ${VMID} bleibt zum Debuggen stehen (aufräumen mit: qm destroy ${VMID})."
+  else
+    msg_info "Räume die unbrauchbare VM ${VMID} auf (behalten mit KEEP_ON_FAILURE=1)..."
+    if qm destroy "$VMID" --purge >/dev/null 2>&1; then
+      msg_ok "VM ${VMID} entfernt."
+    else
+      msg_warn "qm destroy ${VMID} fehlgeschlagen - bitte manuell aufräumen: qm destroy ${VMID}"
+    fi
+  fi
   exit 1
 fi
 
@@ -1313,31 +1646,100 @@ fi
 # ----------------------------------------------------------------------------
 step 6 "VM starten"
 
+# Startet die VM und fängt die zwei bekannten Live-Blocker automatisch ab:
+#   1) "MAX n vcpus allowed per VM" -> CORES auf Host-Threads senken
+#   2) "Cannot allocate memory"     -> MEMORY schrittweise auf freien RAM senken
+# Ohne diese Fallbacks bleibt eine halbfertige VM liegen und der Einzeiler
+# bricht mit Exit 255 ab (Live-Fall 2026-11-11: 16-GB-Default auf kleinem Host).
+START_ERR=""
+START_RC=0
+try_qm_start() {
+  set +e
+  START_ERR="$(qm start "$VMID" 2>&1)"
+  START_RC=$?
+  set -e
+  if [ "$START_RC" -ne 0 ]; then
+    echo "$START_ERR" >&2
+  fi
+  return "$START_RC"
+}
+
+start_vm_with_fallback() {
+  local mem_now="" fit="" target=""
+
+  if try_qm_start; then
+    msg_ok "VM gestartet."
+    return 0
+  fi
+
+  # --- Fallback 1: vCPU-Limit ---
+  if echo "$START_ERR" | grep -q "vcpus allowed per VM"; then
+    msg_warn "qm start blockiert durch das vCPU-Limit des Nodes - setze CORES=${HOST_THREADS:-4} und starte erneut..."
+    if ! qm set "$VMID" --cores "${HOST_THREADS:-4}" >/dev/null 2>&1; then
+      msg_err "Konnte CORES nicht auf ${HOST_THREADS:-4} setzen (qm set fehlgeschlagen)."
+      return 1
+    fi
+    if try_qm_start; then
+      CORES="${HOST_THREADS:-4}"
+      msg_ok "VM gestartet (CORES automatisch auf ${CORES} reduziert)."
+      return 0
+    fi
+  fi
+
+  # --- Fallback 2: zu wenig Host-RAM ---
+  if echo "$START_ERR" | grep -qiE "cannot set up guest memory|Cannot allocate memory|out of memory"; then
+    print_ram_diagnostics
+    mem_now="$(qm config "$VMID" 2>/dev/null | awk '/^memory:/{print $2; exit}')"
+    case "${mem_now:-}" in ''|*[!0-9]*) mem_now="$MEMORY" ;; esac
+    fit="$(host_memory_fit_mb)"
+    if [ "$fit" -ge "$mem_now" ] || [ "$fit" -lt "$MIN_MEMORY_MB" ]; then
+      # MemAvailable war offenbar zu optimistisch (z.B. paralleler Start einer
+      # anderen VM oder overcommit_memory=2) bzw. liefert 0. Erst nur 1 GB
+      # weniger versuchen (schont die ComfyUI-Leistung), danach halbieren.
+      fit=$(( mem_now - 1024 ))
+      fit=$(( fit / 256 * 256 ))
+    fi
+    target="$fit"
+    while [ "$target" -ge "$MIN_MEMORY_MB" ] && [ "$target" -lt "$mem_now" ]; do
+      msg_warn "Start scheitert an RAM: reduziere ${mem_now} MB -> ${target} MB und versuche erneut..."
+      if ! qm set "$VMID" --memory "$target" >/dev/null 2>&1; then
+        msg_err "Konnte MEMORY nicht auf ${target} MB setzen (qm set fehlgeschlagen)."
+        break
+      fi
+      if try_qm_start; then
+        MEMORY="$target"
+        msg_warn "VM läuft mit ${target} MB RAM (angefordert war ${mem_now} MB)."
+        msg_warn "Mehr RAM später: VM stoppen, dann 'qm set ${VMID} --memory <MB>' und erneut starten."
+        return 0
+      fi
+      mem_now="$target"
+      target=$(( target / 2 ))
+      target=$(( target / 256 * 256 ))
+      # Nie unter das Minimum springen: bei 4096 -> 1920 wird stattdessen
+      # genau 2048 versucht (sonst bliebe der letzte sinnvolle Schritt aus).
+      if [ "$target" -lt "$MIN_MEMORY_MB" ] && [ "$mem_now" -gt "$MIN_MEMORY_MB" ]; then
+        target="$MIN_MEMORY_MB"
+      fi
+    done
+    msg_err "Auch mit reduziertem RAM (Minimum ${MIN_MEMORY_MB} MB) startet die VM nicht."
+  fi
+
+  return 1
+}
+
 VM_IP=""
 MAC=""
 STATIC_CANDIDATE=""
 if [ "$START_VM" = "yes" ]; then
-  # Starten mit Sicherheitsnetz: Falls der Node das vCPU-Limit trotzdem
-  # blockiert (z.B. bei anderem CPU-Typ oder zwischenzeitlich geändertem CORES),
-  # einmal automatisch reduzieren statt abzubrechen.
-  set +e
-  start_err="$(qm start "$VMID" 2>&1)"
-  start_rc=$?
-  set -e
-  if [ "$start_rc" -ne 0 ]; then
-    echo "$start_err" >&2
-    if echo "$start_err" | grep -q "vcpus allowed per VM"; then
-      msg_warn "qm start blockiert durch das vCPU-Limit des Nodes - setze CORES=${HOST_THREADS:-4} und starte erneut..."
-      qm set "$VMID" --cores "${HOST_THREADS:-4}"
-      qm start "$VMID"
-    else
-      msg_err "qm start schlug fehl (Ausgabe oben, Exit ${start_rc}). Diagnose:"
-      msg_err "  qm config ${VMID}   # Cores/Memory/Disks prüfen"
-      msg_err "  Details: ${LOG_FILE}"
-      exit 1
-    fi
+  if ! start_vm_with_fallback; then
+    msg_err "qm start schlug fehl (Ausgabe oben, Exit ${START_RC}). Die VM ${VMID} bleibt zum Debuggen erhalten."
+    msg_err "Diagnose:"
+    msg_err "  qm config ${VMID}                      # Cores/Memory/Disks prüfen"
+    msg_err "  qm set ${VMID} --memory 8192 && qm start ${VMID}"
+    msg_err "  qm destroy ${VMID}                     # VM samt Disks wieder entfernen"
+    msg_err "  Details: ${LOG_FILE}"
+    exit 1
   fi
-  msg_ok "VM gestartet."
 
   # --------------------------------------------------------------------------
   # Schritt 7: Auf IP-Adresse warten (mehrstufig - siehe detect_vm_ip)
@@ -1391,6 +1793,63 @@ fi
 # ----------------------------------------------------------------------------
 # Schritt 8: ComfyUI per SSH installieren und auf Webserver warten
 # ----------------------------------------------------------------------------
+# 8b + 8c als Funktion, damit SKIP_APP_INSTALL (Testlauf) sauber davor abbiegen
+# kann, ohne den Ablauf zu duplizieren. Setzt COMFYUI_READY.
+install_comfyui_in_vm() {
+  local install_rc=0
+  # 8b: install.sh herunterladen und in der VM ausführen (Output wird live gestreamt)
+  TMP_INSTALL="/tmp/comfyui-install-$$.sh"
+  curl -fsSL --retry 3 --retry-delay 2 "${INSTALL_SCRIPT_URL}" -o "${TMP_INSTALL}"
+  msg_info "Führe install.sh in der VM aus (dauert einige Minuten, Output live)..."
+  # Exit-Code ABFANGEN statt unter set -e abzubrechen: Die VM existiert schon,
+  # ein Install-Fehler im Gast darf nicht die Summary/Anleitung zum Wiederholen
+  # (inkl. VM-IP) verschlucken und den Host-Lauf mit generischem ERR-Trap beenden.
+  set +e
+  ssh -i "${SSH_PUBKEY_FILE%.pub}" \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=10 -o LogLevel=ERROR \
+      -o ServerAliveInterval=30 -o ServerAliveCountMax=10 \
+      "root@${VM_IP}" 'bash -s' < "${TMP_INSTALL}"
+  install_rc=$?
+  set -e
+  # Auch bei Fehlern aufräumen (kein Key-Material/Token im /tmp des Hosts)
+  rm -f "${TMP_INSTALL}"
+  if [ "$install_rc" -ne 0 ]; then
+    msg_warn "install.sh in der VM endete mit Exit-Code ${install_rc} (vollständige Fehlerkette oben)."
+    msg_warn "VM ${VMID} läuft bereits (IP ${VM_IP}) - Installation in der VM wiederholen, siehe Zusammenfassung unten."
+    COMFYUI_READY=0
+    return 0
+  fi
+
+  # 8c: Auf den ComfyUI-Webserver warten
+  msg_info "Warte auf ComfyUI-Webserver (Port ${COMFYUI_PORT})..."
+  set +e
+  QUIET_ERR=1
+  COMFYUI_READY=0
+  ELAPSED=0
+  while [ "$ELAPSED" -lt "$WAIT_TIMEOUT" ]; do
+    if timeout 3 bash -c "</dev/tcp/${VM_IP}/${COMFYUI_PORT}" 2>/dev/null; then
+      COMFYUI_READY=1
+      break
+    fi
+    sleep 15
+    ELAPSED=$((ELAPSED + 15))
+    # Status alle 2 Minuten ausgeben
+    if [ $((ELAPSED % 120)) -eq 0 ]; then
+      msg_info "... ${ELAPSED}s vergangen - Installation läuft noch"
+    fi
+  done
+  set -e
+  QUIET_ERR=0
+
+  if [ "$COMFYUI_READY" = "1" ]; then
+    msg_ok "ComfyUI-Server ist online!"
+  else
+    msg_warn "Port ${COMFYUI_PORT} nach $((WAIT_TIMEOUT / 60)) Minuten nicht erreichbar."
+    msg_warn "In der VM prüfen: journalctl -u comfyui -e"
+  fi
+}
+
 if [ -n "$VM_IP" ] && [ "$WAIT_FOR_COMFYUI" = "yes" ]; then
   step 8 "ComfyUI installieren (per SSH auf ${VM_IP})"
 
@@ -1416,59 +1875,13 @@ if [ -n "$VM_IP" ] && [ "$WAIT_FOR_COMFYUI" = "yes" ]; then
   fi
   msg_ok "SSH erreichbar."
 
-  # 8b: install.sh herunterladen und in der VM ausführen (Output wird live gestreamt)
-  TMP_INSTALL="/tmp/comfyui-install-$$.sh"
-  curl -fsSL --retry 3 --retry-delay 2 "${INSTALL_SCRIPT_URL}" -o "${TMP_INSTALL}"
-  msg_info "Führe install.sh in der VM aus (dauert einige Minuten, Output live)..."
-  # Exit-Code ABFANGEN statt unter set -e abzubrechen: Die VM existiert schon,
-  # ein Install-Fehler im Gast darf nicht die Summary/Anleitung zum Wiederholen
-  # (inkl. VM-IP) verschlucken. ServerAlive verhindert stille SSH-Hänger bei
-  # langen Downloads (Torch/Modelle).
-  set +e
-  ssh -i "${SSH_PUBKEY_FILE%.pub}" \
-      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-      -o ConnectTimeout=10 -o LogLevel=ERROR \
-      -o ServerAliveInterval=60 -o ServerAliveCountMax=10 \
-      "root@${VM_IP}" 'bash -s' < "${TMP_INSTALL}"
-  INSTALL_RC=$?
-  set -e
-  rm -f "${TMP_INSTALL}"
-  if [ "$INSTALL_RC" -ne 0 ]; then
-    msg_warn "install.sh in der VM endete mit Exit-Code ${INSTALL_RC} (vollständige Fehlerkette oben)."
-    msg_warn "VM ${VMID} läuft bereits (IP ${VM_IP}) - Installation in der VM wiederholen, siehe Zusammenfassung unten."
-  fi
-
-  # 8c: Auf den ComfyUI-Webserver warten (nur sinnvoll, wenn die Installation
-  # in der VM erfolgreich durchlief - sonst nicht 30 Minuten sinnlos pollen)
-  COMFYUI_READY=0
-  if [ "${INSTALL_RC:-0}" -eq 0 ]; then
-    msg_info "Warte auf ComfyUI-Webserver (Port ${COMFYUI_PORT})..."
-    set +e
-    QUIET_ERR=1
-    ELAPSED=0
-    while [ "$ELAPSED" -lt "$WAIT_TIMEOUT" ]; do
-      if timeout 3 bash -c "</dev/tcp/${VM_IP}/${COMFYUI_PORT}" 2>/dev/null; then
-        COMFYUI_READY=1
-        break
-      fi
-      sleep 15
-      ELAPSED=$((ELAPSED + 15))
-      # Status alle 2 Minuten ausgeben
-      if [ $((ELAPSED % 120)) -eq 0 ]; then
-        msg_info "... ${ELAPSED}s vergangen - Installation läuft noch"
-      fi
-    done
-    set -e
-    QUIET_ERR=0
-
-    if [ "$COMFYUI_READY" = "1" ]; then
-      msg_ok "ComfyUI-Server ist online!"
-    else
-      msg_warn "Port ${COMFYUI_PORT} nach $((WAIT_TIMEOUT / 60)) Minuten nicht erreichbar."
-      msg_warn "In der VM prüfen: journalctl -u comfyui -e"
-    fi
+  if [ "${SKIP_APP_INSTALL:-0}" = "1" ]; then
+    INSTALL_SKIPPED=1
+    COMFYUI_READY=0
+    msg_warn "SKIP_APP_INSTALL=1: ComfyUI wird NICHT installiert."
+    msg_warn "Der Testlauf ist damit durch: VM angelegt, gebootet, Netzwerk + SSH funktionieren."
   else
-    msg_warn "Überspringe Webserver-Warten, weil die VM-Installation mit Exit ${INSTALL_RC} endete (siehe Fehlerkette oben)."
+    install_comfyui_in_vm
   fi
 else
   COMFYUI_READY=0
@@ -1488,13 +1901,37 @@ fi
 echo
 echo "  VMID          : ${VMID}"
 echo "  Name          : ${VM_NAME}"
-echo "  Maschine      : ${MACHINE}"
+echo "  Maschine      : ${MACHINE} (${BIOS})"
+echo "  vCPU / RAM    : ${CORES} / ${MEMORY} MB"
+echo "  Disk          : ${DISK_SIZE} GB (${STORAGE})"
 echo "  SSH-Key       : ${SSH_PUBKEY_FILE}"
 echo "  Konsolen-PW   : ${CONSOLE_PASSWORD}  (NUR lokal über 'qm terminal ${VMID}' / Proxmox-Konsole, nicht per SSH)"
 if [ -n "$VM_IP" ]; then
   echo "  VM-IP         : ${VM_IP}"
 fi
 echo
+
+# Testlauf (SKIP_APP_INSTALL=1): VM + Boot + Netzwerk + SSH sind bewiesen,
+# ComfyUI wurde absichtlich nicht installiert.
+if [ "${INSTALL_SKIPPED:-0}" = "1" ]; then
+  echo
+  msg_ok "════════════════════════════════════════════════════════"
+  msg_ok "  TESTLAUF OK: VM erstellt, gebootet, Netzwerk + SSH laufen"
+  msg_ok "════════════════════════════════════════════════════════"
+  echo
+  echo "  Die VM bleibt stehen (gestoppt wird nichts). Nächste Schritte:"
+  echo
+  echo "  1) RAM auf einen für ComfyUI sinnvollen Wert setzen (>= 8 GB):"
+  echo "       qm set ${VMID} --memory 8192 --balloon 0"
+  echo
+  echo "  2) Installation in der VM nachholen:"
+  echo "       ssh -i ${SSH_PUBKEY_FILE%.pub} root@${VM_IP} \\"
+  echo "         'bash -c \"\$(curl -fsSL ${INSTALL_SCRIPT_URL})\"'"
+  echo
+  echo "  3) Danach: http://${VM_IP}:${COMFYUI_PORT}"
+  echo
+  exit 0
+fi
 
 # Erfolg: ComfyUI ist erreichbar -> großes Abschluss-Banner mit der URL
 if [ "${COMFYUI_READY:-0}" = "1" ]; then
