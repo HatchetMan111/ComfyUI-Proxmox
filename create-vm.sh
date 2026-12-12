@@ -48,7 +48,7 @@ msg_ok()   { echo -e "${C_OK}✔${C_RESET} $*"; }
 msg_warn() { echo -e "${C_WARN}⚠${C_RESET} $*"; }
 msg_err()  { echo -e "${C_ERR}✖${C_RESET} $*" >&2; }
 
-SCRIPT_BUILD="2026-11-10-v2"
+SCRIPT_BUILD="2026-12-12-v2"
 echo -e "${C_STEP}ComfyUI-Proxmox create-vm.sh – Build ${SCRIPT_BUILD}${C_RESET}"
 echo -e "${C_STEP}Wenn hier NICHT 'Build ${SCRIPT_BUILD}' steht, führst du eine alte Kopie aus!${C_RESET}"
 echo -e "${C_STEP}Log: /var/log/comfyui-create-vm-<VMID>.log (wird nach Feststehen der VMID angelegt)${C_RESET}"
@@ -765,8 +765,10 @@ esac
 if [ -z "$VMID" ]; then
   VMID="$(pvesh get /cluster/nextid)"
 fi
-if qm status "$VMID" >/dev/null 2>&1; then
-  msg_err "VMID ${VMID} existiert bereits. Andere VMID mit VMID=<id> angeben."
+# VM- und CT-IDs teilen sich einen Namespace: Auch eine LXC mit dieser ID
+# blockiert die VM-Erstellung (Live-Fall: CT 113 "comfyui" existierte bereits).
+if qm status "$VMID" >/dev/null 2>&1 || pct status "$VMID" >/dev/null 2>&1; then
+  msg_err "VMID ${VMID} existiert bereits (VM oder LXC - IDs teilen einen Namespace). Andere VMID mit VMID=<id> angeben oder leer lassen (automatisch)."
   exit 1
 fi
 msg_ok "Konfiguration steht. Verwende VMID ${VMID} (Maschine: ${MACHINE})."
@@ -815,7 +817,10 @@ fi
 step 2 "SSH-Key ermitteln"
 
 if [ -z "$SSH_PUBKEY_FILE" ]; then
-  for f in /root/.ssh/id_ed25519.pub /root/.ssh/id_rsa.pub; do
+  # comfyui_vm_key ZUERST: Ein früherer Lauf dieses Scripts hat ihn ggf. schon
+  # erzeugt - wiederverwenden statt bei jedem Re-Run neu zu generieren
+  # (ssh-keygen würde sonst wegen existierender Datei abbrechen).
+  for f in /root/.ssh/comfyui_vm_key.pub /root/.ssh/id_ed25519.pub /root/.ssh/id_rsa.pub; do
     if [ -f "$f" ]; then
       SSH_PUBKEY_FILE="$f"
       break
@@ -823,11 +828,16 @@ if [ -z "$SSH_PUBKEY_FILE" ]; then
   done
 fi
 if [ -z "$SSH_PUBKEY_FILE" ] || [ ! -f "$SSH_PUBKEY_FILE" ]; then
-  msg_warn "Kein bestehender SSH-Key auf dem Host gefunden. Erzeuge einen neuen..."
-  mkdir -p /root/.ssh
-  ssh-keygen -t ed25519 -N "" -f /root/.ssh/comfyui_vm_key -q
-  SSH_PUBKEY_FILE="/root/.ssh/comfyui_vm_key.pub"
-  msg_warn "Neuer privater Schlüssel liegt auf dem Host unter: /root/.ssh/comfyui_vm_key"
+  if [ -f /root/.ssh/comfyui_vm_key ]; then
+    SSH_PUBKEY_FILE="/root/.ssh/comfyui_vm_key.pub"
+    msg_info "Wiederverwende vorhandenen VM-Key: /root/.ssh/comfyui_vm_key"
+  else
+    msg_warn "Kein bestehender SSH-Key auf dem Host gefunden. Erzeuge einen neuen..."
+    mkdir -p /root/.ssh
+    ssh-keygen -t ed25519 -N "" -f /root/.ssh/comfyui_vm_key -q
+    SSH_PUBKEY_FILE="/root/.ssh/comfyui_vm_key.pub"
+    msg_warn "Neuer privater Schlüssel liegt auf dem Host unter: /root/.ssh/comfyui_vm_key"
+  fi
 fi
 msg_ok "SSH-Key: ${SSH_PUBKEY_FILE}"
 
@@ -984,7 +994,10 @@ if [ -n "$PCI_HOSTPCI" ]; then
 fi
 
 qm create "$VMID" "${CREATE_ARGS[@]}"
-qm resize "$VMID" scsi0 "${DISK_SIZE}G" >/dev/null
+qm resize "$VMID" scsi0 "${DISK_SIZE}G" >/dev/null || {
+  msg_err "qm resize auf ${DISK_SIZE}G fehlgeschlagen - DISK_SIZE muss größer als das Cloud-Image sein (mind. 10 GB empfohlen, Default 64). VM ${VMID} wurde erstellt, aber nicht vorbereitet/gestartet."
+  exit 1
+}
 msg_ok "VM ${VMID} erstellt (${MACHINE} + OVMF/UEFI, ${DISK_SIZE}G Disk)."
 
 # ----------------------------------------------------------------------------
@@ -1154,7 +1167,86 @@ EOF
   mkdir -p "$mnt/etc/cloud"
   touch "$mnt/etc/cloud/cloud-init.disabled"
 
-  # 5b) qemu-guest-agent beim ersten Boot nachinstallieren: Cloud-Images
+  # 5b) Root-Partition auf die echte Disk-Größe wachsen lassen (First Boot):
+  # qm resize vergrößert nur das Volume (z.B. 3,5 GB Image -> 64 GB), die
+  # Partition+FS im Gast bleiben klein - cloud-init (growpart) ist deaktiviert,
+  # also übernimmt diese Unit das Wachsen. Läuft VOR sshd, damit der Installer
+  # (Torch-Download ~10 GB) nicht in eine 3,5-GB-Rootplatte läuft.
+  cat > "$mnt/usr/local/sbin/comfyui-grow-root.sh" <<'EOF'
+#!/bin/sh
+# Wächst Root-Partition + Dateisystem auf die Volume-Größe (qm resize).
+# Ergebnis landet in /var/log/comfyui-grow-root.log. One-shot per Marker-Datei.
+set -u
+exec >>/var/log/comfyui-grow-root.log 2>&1
+echo "comfyui-grow-root: Start"
+SRC="$(findmnt -no SOURCE / 2>/dev/null | head -n1)"
+case "$SRC" in
+  /dev/*) ;;
+  *) echo "Kein Block-Device als Root ($SRC) - nichts zu tun."; exit 0 ;;
+esac
+DISK="$(lsblk -no PKNAME "$SRC" 2>/dev/null | head -n1)"
+PART="$(cat "/sys/class/block/$(basename "$SRC")/partition" 2>/dev/null || true)"
+if [ -z "$DISK" ] || [ -z "$PART" ]; then
+  echo "Disk/Partition nicht ermittelbar (dev=$SRC disk=$DISK part=$PART) - beim nächsten Boot neuer Versuch."
+  exit 0
+fi
+echo "Root: $SRC auf /dev/$DISK Partition $PART"
+if ! command -v growpart >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  i=0
+  while [ "$i" -lt 5 ]; do
+    if apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq -o DPkg::Lock::Timeout=120 cloud-guest-utils >/dev/null 2>&1; then
+      break
+    fi
+    i=$((i + 1))
+    sleep 10
+  done
+fi
+GROWN=0
+if command -v growpart >/dev/null 2>&1; then
+  growpart "/dev/$DISK" "$PART" || echo "growpart: NOCHANGE oder Fehler (Partition schon groß?)"
+  partx -u "/dev/$DISK" >/dev/null 2>&1 || partprobe "/dev/$DISK" >/dev/null 2>&1 || true
+  GROWN=1
+else
+  echo "growpart nicht verfügbar/installierbar - kein Done-Marker, nächster Boot versucht es erneut."
+fi
+FSTYPE="$(blkid -o value -s TYPE "$SRC" 2>/dev/null || true)"
+case "$FSTYPE" in
+  ext2|ext3|ext4) resize2fs "$SRC" || echo "resize2fs fehlgeschlagen" ;;
+  xfs)  command -v xfs_growfs >/dev/null 2>&1 && xfs_growfs / >/dev/null 2>&1 || echo "xfs_growfs fehlt/fehlgeschlagen" ;;
+  btrfs) command -v btrfs >/dev/null 2>&1 && btrfs filesystem resize max "$SRC" >/dev/null 2>&1 || echo "btrfs-Resize fehlgeschlagen" ;;
+  *) echo "Unbekanntes Dateisystem '$FSTYPE' - kein Online-Resize versucht." ;;
+esac
+if [ "$GROWN" = "1" ]; then
+  touch /etc/comfyui-grow-root.done 2>/dev/null || true
+  systemctl disable comfyui-grow-root.service >/dev/null 2>&1 || true
+fi
+echo "comfyui-grow-root: fertig - $(df -h / 2>/dev/null | tail -1)"
+exit 0
+EOF
+  chmod 755 "$mnt/usr/local/sbin/comfyui-grow-root.sh"
+  cat > "$mnt/etc/systemd/system/comfyui-grow-root.service" <<'EOF'
+[Unit]
+Description=ComfyUI-VM: Root-Partition auf echte Disk-Größe wachsen (First Boot)
+After=local-fs.target network-online.target
+Before=ssh.service sshd.service
+Wants=network-online.target
+ConditionPathExists=!/etc/comfyui-grow-root.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/comfyui-grow-root.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  mkdir -p "$mnt/etc/systemd/system/multi-user.target.wants"
+  ln -sf /etc/systemd/system/comfyui-grow-root.service \
+    "$mnt/etc/systemd/system/multi-user.target.wants/comfyui-grow-root.service" 2>/dev/null || true
+  msg_info "First-Boot-Growpart eingerichtet (Root wächst auf ${DISK_SIZE}G, vor SSH-Start)."
+
+  # 5c) qemu-guest-agent beim ersten Boot nachinstallieren: Cloud-Images
   # bringen ihn nicht mit, ohne ihn liefert 'qm guest cmd ... network-get-
   # interfaces' nichts und die IP-Erkennung bleibt auf ARP/Sniffing beschränkt
   # (Live-Fall: der Agent lief nie). Die Unit läuft bewusst NACH
@@ -1212,6 +1304,7 @@ if prepare_image; then
   msg_info "Geschriebene Netzconfig: /etc/systemd/network/89-comfyui.network (im Gast prüfen mit: cat /etc/systemd/network/89-comfyui.network; networkctl status)"
 else
   msg_err "Image-Vorbereitung fehlgeschlagen - breche ab (VM wurde NICHT gestartet)."
+  msg_err "VM ${VMID} existiert bereits mit Disk - entweder beheben und starten (qm start ${VMID}) oder verwerfen: qm destroy ${VMID}"
   exit 1
 fi
 
@@ -1327,38 +1420,55 @@ if [ -n "$VM_IP" ] && [ "$WAIT_FOR_COMFYUI" = "yes" ]; then
   TMP_INSTALL="/tmp/comfyui-install-$$.sh"
   curl -fsSL --retry 3 --retry-delay 2 "${INSTALL_SCRIPT_URL}" -o "${TMP_INSTALL}"
   msg_info "Führe install.sh in der VM aus (dauert einige Minuten, Output live)..."
+  # Exit-Code ABFANGEN statt unter set -e abzubrechen: Die VM existiert schon,
+  # ein Install-Fehler im Gast darf nicht die Summary/Anleitung zum Wiederholen
+  # (inkl. VM-IP) verschlucken. ServerAlive verhindert stille SSH-Hänger bei
+  # langen Downloads (Torch/Modelle).
+  set +e
   ssh -i "${SSH_PUBKEY_FILE%.pub}" \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o ConnectTimeout=10 -o LogLevel=ERROR \
+      -o ServerAliveInterval=60 -o ServerAliveCountMax=10 \
       "root@${VM_IP}" 'bash -s' < "${TMP_INSTALL}"
-  rm -f "${TMP_INSTALL}"
-
-  # 8c: Auf den ComfyUI-Webserver warten
-  msg_info "Warte auf ComfyUI-Webserver (Port ${COMFYUI_PORT})..."
-  set +e
-  QUIET_ERR=1
-  COMFYUI_READY=0
-  ELAPSED=0
-  while [ "$ELAPSED" -lt "$WAIT_TIMEOUT" ]; do
-    if timeout 3 bash -c "</dev/tcp/${VM_IP}/${COMFYUI_PORT}" 2>/dev/null; then
-      COMFYUI_READY=1
-      break
-    fi
-    sleep 15
-    ELAPSED=$((ELAPSED + 15))
-    # Status alle 2 Minuten ausgeben
-    if [ $((ELAPSED % 120)) -eq 0 ]; then
-      msg_info "... ${ELAPSED}s vergangen - Installation läuft noch"
-    fi
-  done
+  INSTALL_RC=$?
   set -e
-  QUIET_ERR=0
+  rm -f "${TMP_INSTALL}"
+  if [ "$INSTALL_RC" -ne 0 ]; then
+    msg_warn "install.sh in der VM endete mit Exit-Code ${INSTALL_RC} (vollständige Fehlerkette oben)."
+    msg_warn "VM ${VMID} läuft bereits (IP ${VM_IP}) - Installation in der VM wiederholen, siehe Zusammenfassung unten."
+  fi
 
-  if [ "$COMFYUI_READY" = "1" ]; then
-    msg_ok "ComfyUI-Server ist online!"
+  # 8c: Auf den ComfyUI-Webserver warten (nur sinnvoll, wenn die Installation
+  # in der VM erfolgreich durchlief - sonst nicht 30 Minuten sinnlos pollen)
+  COMFYUI_READY=0
+  if [ "${INSTALL_RC:-0}" -eq 0 ]; then
+    msg_info "Warte auf ComfyUI-Webserver (Port ${COMFYUI_PORT})..."
+    set +e
+    QUIET_ERR=1
+    ELAPSED=0
+    while [ "$ELAPSED" -lt "$WAIT_TIMEOUT" ]; do
+      if timeout 3 bash -c "</dev/tcp/${VM_IP}/${COMFYUI_PORT}" 2>/dev/null; then
+        COMFYUI_READY=1
+        break
+      fi
+      sleep 15
+      ELAPSED=$((ELAPSED + 15))
+      # Status alle 2 Minuten ausgeben
+      if [ $((ELAPSED % 120)) -eq 0 ]; then
+        msg_info "... ${ELAPSED}s vergangen - Installation läuft noch"
+      fi
+    done
+    set -e
+    QUIET_ERR=0
+
+    if [ "$COMFYUI_READY" = "1" ]; then
+      msg_ok "ComfyUI-Server ist online!"
+    else
+      msg_warn "Port ${COMFYUI_PORT} nach $((WAIT_TIMEOUT / 60)) Minuten nicht erreichbar."
+      msg_warn "In der VM prüfen: journalctl -u comfyui -e"
+    fi
   else
-    msg_warn "Port ${COMFYUI_PORT} nach $((WAIT_TIMEOUT / 60)) Minuten nicht erreichbar."
-    msg_warn "In der VM prüfen: journalctl -u comfyui -e"
+    msg_warn "Überspringe Webserver-Warten, weil die VM-Installation mit Exit ${INSTALL_RC} endete (siehe Fehlerkette oben)."
   fi
 else
   COMFYUI_READY=0

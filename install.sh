@@ -42,7 +42,7 @@ err()    { echo -e "${C_ERR}✖${C_RESET} $*" >&2; }
 die()    { err "$1"; exit 1; }
 header() { echo -e "\n${C_STEP}${C_BOLD}━━━ $1 ━━━${C_RESET}"; }
 
-SCRIPT_BUILD="2026-11-10-v1"
+SCRIPT_BUILD="2026-12-12-v2"
 APP_NAME="ComfyUI"
 APP_REPO="https://github.com/comfy-org/ComfyUI"
 APP_DIR="/opt/ComfyUI"
@@ -52,6 +52,15 @@ SERVICE_USER="comfyui"
 MANAGER_REPO="https://github.com/ltdrdata/ComfyUI-Manager"
 ONE_LINER="bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/ComfyUI-Proxmox/main/install.sh)\""
 CREATE_VM_URL="https://raw.githubusercontent.com/HatchetMan111/ComfyUI-Proxmox/main/create-vm.sh"
+# Globale Laufzeit-Variablen IMMER initialisieren (set -u): setup_gpu/setup_uv
+# setzen sie im Install-Pfad, im --update-Pfad müssen sie trotzdem definiert
+# sein, sonst stirbt install_pytorch_and_requirements mit "unbound variable".
+GPU_TYPE="${GPU_TYPE:-}"
+GPU_DETECTED="none"
+PYTORCH_INDEX=""
+DEFAULT_INDEX=""
+MODE="install"
+PURGE_DATA=0
 
 # Deboge einzeilig umschalten: install.sh --debug schaltet bash -x ab hier ein
 DEBUG_MODE=0
@@ -78,9 +87,16 @@ err_chain() {
 trap err_chain ERR
 
 LOG_FILE="${LOG_FILE:-/var/log/${SERVICE_NAME}-install.log}"
-mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
-# shellcheck disable=SC2094
-exec > >(tee -a "$LOG_FILE") 2>&1
+# Log-Spiegelung nur, wenn die Datei wirklich schreibbar ist: Sonst (z.B.
+# --help/--status als Nicht-root) würde tee ins Leere schreiben und die
+# Ausgabe verschlucken statt sie zu zeigen.
+if mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null && touch "$LOG_FILE" 2>/dev/null; then
+  # shellcheck disable=SC2094
+  exec > >(tee -a "$LOG_FILE") 2>&1
+else
+  echo "WARNUNG: Log-Datei ${LOG_FILE} nicht schreibbar - Ausgabe nur ins Terminal." >&2
+  LOG_FILE=""
+fi
 
 usage() {
   cat <<EOF
@@ -157,13 +173,20 @@ handle_proxmox_host() {
 # =============================================================================
 # Vorabprüfungen
 # =============================================================================
+# apt-Wrapper mit Lock-Timeout: Die First-Boot-Unit (guest-agent/growpart aus
+# create-vm.sh) kann zeitgleich apt nutzen - statt sofort mit "Could not get
+# lock" abzubrechen, wartet apt bis 300s auf den Lock.
+apt_get() {
+  DEBIAN_FRONTEND=noninteractive command apt-get -o DPkg::Lock::Timeout=300 "$@"
+}
+
 check_prerequisites() {
   [ "$(id -u)" -eq 0 ] || die "Bitte als root ausführen (z.B. per SSH in der VM)."
   command -v systemctl >/dev/null 2>&1 || die "systemd nicht gefunden - dieses Script braucht ein normales Linux (Debian/Ubuntu)."
   command -v curl >/dev/null 2>&1 || {
     info "curl fehlt - installiere es..."
-    apt-get update -qq || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates || die "curl konnte nicht installiert werden."
+    apt_get update -qq || true
+    apt_get install -y -qq curl ca-certificates || die "curl konnte nicht installiert werden."
   }
   ok "Läuft als root mit systemd."
 }
@@ -174,20 +197,22 @@ check_prerequisites() {
 install_base_packages() {
   header "Basispakete installieren"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq || warn "apt-get update hatte Probleme (Netzwerk/Repo) - fahre fort."
-  local pkgs=(git curl wget ca-certificates build-essential python3 python3-venv \
-              pciutils ffmpeg fontconfig libgl1 libglib2.0-0 libsm6 libxext6 \
-              libxrender1 unzip tzdata)
+  apt_get update -qq || warn "apt-get update hatte Probleme (Netzwerk/Repo) - fahre fort."
   # time_t-Transition (Debian 13, Ubuntu 24.04): Paket heißt libglib2.0-0t64.
-  # Dynamisch per apt-cache entscheiden statt OS-String-Spezulation.
+  # Dynamisch per apt-cache entscheiden statt OS-String-Spezulation - und in
+  # BEIDEN Versuchen (Haupt- und Fallback-Liste) denselben Namen verwenden.
+  local glib_pkg="libglib2.0-0"
   if apt-cache show libglib2.0-0t64 >/dev/null 2>&1; then
-    pkgs=("${pkgs[@]/libglib2.0-0/libglib2.0-0t64}")
+    glib_pkg="libglib2.0-0t64"
   fi
-  if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"; then
+  local pkgs=(git curl wget ca-certificates build-essential python3 python3-venv \
+              pciutils ffmpeg fontconfig libgl1 "${glib_pkg}" libsm6 libxext6 \
+              libxrender1 unzip tzdata)
+  if ! apt_get install -y -qq "${pkgs[@]}"; then
     warn "Ein Paketblock schlug fehl - zweiter Versuch ohne libgl1-Paketliste..."
     local base=(git curl wget ca-certificates build-essential python3 python3-venv pciutils unzip tzdata)
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${base[@]}" || die "Basispakete konnten nicht installiert werden (apt-Fehler oben - komplette Kette beachten)."
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg fontconfig libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 || warn "Grafik-/Video-Bibliotheken fehlen teilweise - ComfyUI läuft trotzdem, manche Nodes evtl. nicht."
+    apt_get install -y -qq "${base[@]}" || die "Basispakete konnten nicht installiert werden (apt-Fehler oben - komplette Kette beachten)."
+    apt_get install -y -qq ffmpeg fontconfig libgl1 "${glib_pkg}" libsm6 libxext6 libxrender1 || warn "Grafik-/Video-Bibliotheken fehlen teilweise - ComfyUI läuft trotzdem, manche Nodes evtl. nicht."
   fi
   ok "Basispakete stehen."
 }
@@ -198,7 +223,7 @@ install_guest_agent() {
     ok "Gast-Agent bereits installiert."
     return 0
   fi
-  if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-guest-agent; then
+  if apt_get install -y -qq qemu-guest-agent; then
     systemctl enable --now qemu-guest-agent 2>/dev/null || warn "Gast-Agent-Service konnte nicht gestartet werden (Best Effort)."
     ok "Gast-Agent installiert."
   else
@@ -235,10 +260,10 @@ install_nvidia_driver() {
   fi
 
   if [ "$os_id" = "ubuntu" ]; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ubuntu-drivers-common || die "ubuntu-drivers-common fehlgeschlagen."
+    apt_get install -y -qq ubuntu-drivers-common || die "ubuntu-drivers-common fehlgeschlagen."
     if ! ubuntu-drivers autoinstall; then
       warn "ubuntu-drivers autoinstall schlug fehl - Fallback: nvidia-driver-570-server..."
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvidia-driver-570-server nvidia-utils-570-server \
+      apt_get install -y -qq nvidia-driver-570-server nvidia-utils-570-server \
         || die "NVIDIA-Treiberinstallation fehlgeschlagen (apt-Fehler oben beachten)."
     fi
   else
@@ -250,10 +275,10 @@ install_nvidia_driver() {
       for f in /etc/apt/sources.list.d/*.sources; do
         [ -f "$f" ] && sed -i -E 's/^(Components:.*)$/\1 contrib non-free non-free-firmware/' "$f" || true
       done
-      apt-get update -qq || true
+      apt_get update -qq || true
     fi
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvidia-driver nvidia-smi \
-      || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvidia-driver \
+    apt_get install -y -qq nvidia-driver nvidia-smi \
+      || apt_get install -y -qq nvidia-driver \
       || die "NVIDIA-Treiber (Debian) fehlgeschlagen - prüfe die apt-Fehler oben."
   fi
 
@@ -275,10 +300,15 @@ install_amd_intel_runtime() {
   # Intel XPU: level-zero + OpenCL-Laufzeit (Ubuntu 24.04 packt das direkt).
   info "${gpu} erkannt - installiere Laufzeit-Bibliotheken (Vulkan/Level-Zero, Best Effort)..."
   case "$gpu" in
-    amd)   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libvulkan1 mesa-vulkan-drivers \
+    amd)   apt_get install -y -qq libvulkan1 mesa-vulkan-drivers \
              || warn "Vulkan-Bibliotheken fehlgeschlagen (PyTorch-ROCm funktioniert dennoch)." ;;
-    intel) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libvulkan1 mesa-vulkan-drivers intel-opencl-icd libze-intel-gpu1 libze1 \
-             || warn "Intel-XPU-Laufzeit teilweise fehlgeschlagen (Best Effort)." ;;
+    intel) # Getrennt: Sind die XPU-Pakete auf dieser Distro nicht verfügbar
+             # (Namensunterschiede Debian/Ubuntu), darf das NICHT die
+             # Vulkan-Basis mitreißen - daher zwei eigene apt-Blöcke.
+             apt_get install -y -qq libvulkan1 mesa-vulkan-drivers \
+               || warn "Vulkan-Bibliotheken fehlgeschlagen (Best Effort)."
+             apt_get install -y -qq intel-opencl-icd libze-intel-gpu1 libze1 \
+               || warn "Intel-XPU-Laufzeit (level-zero) nicht installiert (Best Effort) - XPU-Torch kann evtl. auf CPU zurückfallen." ;;
   esac
   return 0
 }
@@ -296,10 +326,21 @@ resolve_pytorch_index() {
     *)      die "Unbekannter GPU-Typ für PyTorch-Index: ${gpu}" ;;
   esac
 
+  # Wichtig: NUR den Index-Typ zur eigenen GPU extrahieren. Die README listet
+  # CUDA zuerst - ein ungefilterter "erster Treffer" würde AMD/Intel fälschlich
+  # CUDA-Wheels andrehen (Service startet dann ohne GPU bzw. gar nicht).
+  local idx_pattern=""
+  case "$gpu" in
+    nvidia) idx_pattern='cu[0-9]+' ;;
+    amd)    idx_pattern='rocm[0-9.]+' ;;
+    intel)  idx_pattern='xpu' ;;
+    none)   idx_pattern='cpu' ;;
+  esac
+
   readme="$(curl -fsSL --max-time 20 --retry 2 \
     "${APP_REPO}/raw/main/README.md" 2>/dev/null || true)"
   if [ -n "$readme" ]; then
-    idx="$(echo "$readme" | grep -oE 'https://download\.pytorch\.org/whl/(cu[0-9]+|rocm[0-9.]+|xpu)' | head -1 || true)"
+    idx="$(echo "$readme" | grep -oE "https://download\.pytorch\.org/whl/${idx_pattern}" | head -1 || true)"
     if [ -n "$idx" ]; then
       PYTORCH_INDEX="$idx"
       ok "PyTorch-Index aus der ComfyUI-README ermittelt: ${PYTORCH_INDEX}"
@@ -343,18 +384,39 @@ setup_uv() {
     ok "uv bereits vorhanden: $(/usr/local/bin/uv --version 2>/dev/null || echo unbekannt)"
     return 0
   fi
+
+  local home_dir="${HOME:-/root}" uv_arch="" tmp_dl=""
+  # Weg 1: offizielles Install-Script (legt uv unter ~/.local/bin ab)
   if curl -LsSf --retry 3 --retry-delay 2 https://astral.sh/uv/install.sh | sh >/dev/null 2>&1 \
-     && [ -x "$HOME/.local/bin/uv" ]; then
-    mv "$HOME/.local/bin/uv" /usr/local/bin/uv
-    [ -f "$HOME/.local/bin/uvx" ] && mv "$HOME/.local/bin/uvx" /usr/local/bin/uvx || true
-  elif curl -fsSL --retry 3 --retry-delay 2 https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh | sh >/dev/null 2>&1 \
-     && [ -x "$HOME/.local/bin/uv" ]; then
-    mv "$HOME/.local/bin/uv" /usr/local/bin/uv
-  else
-    die "uv-Installation fehlgeschlagen (beide Wege). Netzwerk prüfen: curl -I https://astral.sh"
+     && [ -x "${home_dir}/.local/bin/uv" ]; then
+    mv "${home_dir}/.local/bin/uv" /usr/local/bin/uv
+    [ -f "${home_dir}/.local/bin/uvx" ] && mv "${home_dir}/.local/bin/uvx" /usr/local/bin/uvx || true
+    ok "uv installiert: $(/usr/local/bin/uv --version 2>/dev/null || echo unbekannt)"
+    return 0
   fi
-  ok "uv installiert: $(/usr/local/bin/uv --version 2>/dev/null || echo unbekannt)"
-  return 0
+
+  # Weg 2 (Fallback): Release-Tarball direkt. HINWEIS: Es gibt KEIN
+  # "uv-installer.sh" in den GitHub-Releases (alter Fallback war toter Code) -
+  # die Assets heißen uv-<arch>-unknown-linux-gnu.tar.gz.
+  case "$(uname -m)" in
+    x86_64|amd64)   uv_arch="x86_64" ;;
+    aarch64|arm64)  uv_arch="aarch64" ;;
+    *) die "uv-Tarball: nicht unterstützte Architektur $(uname -m). Bitte manuell installieren: curl -LsSf https://astral.sh/uv/install.sh | sh" ;;
+  esac
+  tmp_dl="$(mktemp -d)"
+  if curl -fsSL --retry 3 --retry-delay 2 \
+       "https://github.com/astral-sh/uv/releases/latest/download/uv-${uv_arch}-unknown-linux-gnu.tar.gz" \
+       -o "${tmp_dl}/uv.tar.gz" \
+     && tar -xzf "${tmp_dl}/uv.tar.gz" -C "${tmp_dl}" \
+     && install -m 0755 "${tmp_dl}/uv-${uv_arch}-unknown-linux-gnu/uv" /usr/local/bin/uv; then
+    [ -f "${tmp_dl}/uv-${uv_arch}-unknown-linux-gnu/uvx" ] \
+      && install -m 0755 "${tmp_dl}/uv-${uv_arch}-unknown-linux-gnu/uvx" /usr/local/bin/uvx || true
+    rm -rf "${tmp_dl}"
+    ok "uv installiert (Tarball-Fallback): $(/usr/local/bin/uv --version 2>/dev/null || echo unbekannt)"
+    return 0
+  fi
+  rm -rf "${tmp_dl}"
+  die "uv-Installation fehlgeschlagen (beide Wege). Netzwerk prüfen: curl -I https://astral.sh"
 }
 
 # =============================================================================
@@ -369,6 +431,13 @@ deploy_comfyui() {
     git -C "${APP_DIR}" reset --hard origin/main || die "git reset fehlgeschlagen."
     ok "ComfyUI-Code aktualisiert."
     return 0
+  fi
+
+  # Bestehendes Verzeichnis ohne .git NICHT löschen (dort könnten bereits
+  # Modelle liegen) - der alte Code hätte im Clone-Fallback rm -rf auf ein
+  # fremdes Verzeichnis gemacht. Lieber sauber abbrechen.
+  if [ -d "${APP_DIR}" ] && [ -n "$(ls -A "${APP_DIR}" 2>/dev/null)" ]; then
+    die "${APP_DIR} existiert bereits, ist aber kein Git-Checkout (kein .git). Inhalt prüfen/sichern, dann Verzeichnis leeren oder ComfyUI manuell dorthin klonen. Es wurde NICHTS gelöscht."
   fi
 
   mkdir -p "${APP_DIR}"
@@ -398,11 +467,14 @@ install_pytorch_and_requirements() {
   chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}/venv"
 
   local pip_pkgs=(torch torchvision torchaudio)
+  # --extra-index-url statt --index-url: PyPI bleibt als Quelle für die
+  # Abhängigkeiten (sympy, filelock, ...) verfügbar, der GPU-Index liefert
+  # nur die torch-Pakete (Community-Script-Muster).
   info "Installiere PyTorch von ${PYTORCH_INDEX} (je nach Bandbreite mehrere Minuten)..."
-  if ! /usr/local/bin/uv pip install --python "${PY}" --index-url "${PYTORCH_INDEX}" "${pip_pkgs[@]}"; then
+  if ! /usr/local/bin/uv pip install --python "${PY}" --extra-index-url "${PYTORCH_INDEX}" "${pip_pkgs[@]}"; then
     if [ "$PYTORCH_INDEX" != "$DEFAULT_INDEX" ]; then
       warn "Installieren vom ermittelten Index fehlgeschlagen - Fallback auf ${DEFAULT_INDEX}..."
-      /usr/local/bin/uv pip install --python "${PY}" --index-url "$DEFAULT_INDEX" "${pip_pkgs[@]}" || die "PyTorch-Installation fehlgeschlagen (Index + Fallback). Pip-Fehler oben beachten."
+      /usr/local/bin/uv pip install --python "${PY}" --extra-index-url "$DEFAULT_INDEX" "${pip_pkgs[@]}" || die "PyTorch-Installation fehlgeschlagen (Index + Fallback). Pip-Fehler oben beachten."
     else
       die "PyTorch-Installation fehlgeschlagen. Pip-Fehler oben beachten (vollständige Kette)."
     fi
@@ -453,8 +525,11 @@ create_service_user() {
 setup_services() {
   header "systemd-Service (${SERVICE_NAME}.service, Port ${SERVICE_PORT})"
 
-  # Manager/Modell-Downloads landen später als ${SERVICE_USER} in ${APP_DIR}
+  # Manager/Modell-Downloads landen später als ${SERVICE_USER} in ${APP_DIR}.
+  # uv-Cache/Python-Downloads gehören dem Service-User (der Manager installiert
+  # später Pakete im venv) - root-erzeugte Caches würden sonst nur-lesbar sein.
   chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}"
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" /opt/uv-python /opt/uv-cache 2>/dev/null || true
 
   cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
@@ -490,22 +565,35 @@ EOF
 wait_for_comfyui() {
   header "Healthcheck: Web-UI auf localhost:${SERVICE_PORT}"
   info "ComfyUI lädt beim ersten Start Modelle/nodes ein - das kann 1-3 Minuten dauern..."
-  local i=0 max=60
+  local i=0 max=60 failed_checks=0 state=""
   while [ "$i" -lt "$max" ]; do
-    if curl -fsS --max-time 5 "http://localhost:${SERVICE_PORT}/system_stats" >/dev/null 2>&1; then
+    # /system_stats ist der API-Endpunkt, "/" die Web-UI selbst (Fallback,
+    # falls eine ComfyUI-Version /system_stats nicht (mehr) ausliefert)
+    if curl -fsS --max-time 5 "http://localhost:${SERVICE_PORT}/system_stats" >/dev/null 2>&1 \
+       || curl -fsS --max-time 5 "http://localhost:${SERVICE_PORT}/" >/dev/null 2>&1; then
       ok "Web-UI antwortet (HTTP OK auf localhost:${SERVICE_PORT})."
       return 0
     fi
-    if [ "$(systemctl is-active "${SERVICE_NAME}" || true)" != "active" ]; then
-      err "Service ist NICHT aktiv - Auszug aus dem Journal:"
-      journalctl -u "${SERVICE_NAME}" -n 30 --no-pager >&2 || true
-      die "Service '${SERVICE_NAME}' läuft nicht mehr (siehe Journal oben)."
-    fi
+    # Direkt nach 'systemctl restart' ist der Service noch "activating" -
+    # das ist KEIN Fehler. Erst bei 3 konsekutiven failed/inactive-Zuständen
+    # abbrechen (sonst False-Positive bei jedem langsamen Erststart).
+    state="$(systemctl is-active "${SERVICE_NAME}" 2>/dev/null || true)"
+    case "$state" in
+      failed|inactive|dead)
+        failed_checks=$((failed_checks + 1))
+        if [ "$failed_checks" -ge 3 ]; then
+          err "Service ist '${state}' - Auszug aus dem Journal:"
+          journalctl -u "${SERVICE_NAME}" -n 30 --no-pager >&2 || true
+          die "Service '${SERVICE_NAME}' läuft nicht (siehe Journal oben)."
+        fi
+        ;;
+      *) failed_checks=0 ;;
+    esac
     i=$((i + 1))
     sleep 5
   done
-  err "Web-UI antwortete nach $((max * 5 / 60)) Minuten nicht."
-  warn "Service-Status: $(systemctl is-active "${SERVICE_NAME}" || echo unbekannt)"
+  err "Web-UI antwortete nach ${max} Versuchen (mehrere Minuten) nicht."
+  warn "Service-Status: $(systemctl is-active "${SERVICE_NAME}" 2>/dev/null || echo unbekannt)"
   warn "Letztes Journal:"
   journalctl -u "${SERVICE_NAME}" -n 40 --no-pager >&2 || true
   die "Healthcheck fehlgeschlagen - Logs oben, Service prüfen: journalctl -u ${SERVICE_NAME} -e"
@@ -525,14 +613,18 @@ download_model() {
 
   [ -f "${dir}/${file}" ] && { ok "Modell bereits vorhanden: ${file}"; return 0; }
   mkdir -p "$dir"
+  local part_file="${dir}/${file}.part"
   info "Lade ${file} herunter (kann je nach Modell mehrere GB dauern)..."
-  if curl -fL --retry 3 --retry-delay 5 --progress-bar -o "${dir}/${file}.part" "$url"; then
-    mv "${dir}/${file}.part" "${dir}/${file}"
+  # -C - setzt einen abgebrochenen .part-Download fort statt bei 0 zu beginnen.
+  # Schlägt Resume fehl (z.B. Range nicht möglich), einmal frisch ohne -C -.
+  if curl -fL -C - --retry 3 --retry-delay 5 --progress-bar -o "${part_file}" "$url" \
+     || { warn "Download/Resume fehlgeschlagen - Neustart ohne Resume..."; rm -f "${part_file}"; curl -fL --retry 3 --retry-delay 5 --progress-bar -o "${part_file}" "$url"; }; then
+    mv "${part_file}" "${dir}/${file}"
     chown "${SERVICE_USER}:${SERVICE_USER}" "${dir}/${file}"
     ok "Modell installiert: ${dir}/${file}"
   else
-    rm -f "${dir}/${file}.part" 2>/dev/null || true
-    warn "Modell-Download fehlgeschlagen - die UI läuft trotzdem; Modell später via ComfyUI-Manager laden."
+    # .part BLEIBT liegen: Der nächste Lauf setzt den Download fort.
+    warn "Modell-Download fehlgeschlagen - die UI läuft trotzdem; Teil-Download liegt in ${part_file} (erneuter Lauf setzt fort) oder Modell später via ComfyUI-Manager laden."
   fi
   return 0
 }
@@ -566,7 +658,7 @@ print_summary() {
     ok "    (VM-IP herausfinden:  ip a   oder   qm guest cmd <VMID> network-get-interfaces)"
   fi
   ok ""
-  ok "  GPU-Typ       : ${GPU_TYPE}$( [ "$GPU_TYPE" = "none" ] && echo ' (CPU-Modus)' )"
+  ok "  GPU-Typ       : ${GPU_TYPE:-unbekannt}$( [ "${GPU_TYPE:-}" = "none" ] && echo ' (CPU-Modus)' )"
   ok "  Installationspfad: ${APP_DIR}"
   ok "  Service       : systemctl status ${SERVICE_NAME}"
   ok "  Logs          : journalctl -u ${SERVICE_NAME} -e"
@@ -612,9 +704,12 @@ do_uninstall() {
   if [ "${PURGE_DATA:-0}" = "1" ]; then
     info "Lösche ${APP_DIR} inklusive aller Modelle (--purge-data)..."
     rm -rf "${APP_DIR}"
+    rm -rf /opt/uv-python /opt/uv-cache
   else
+    # Alles außer models/ löschen - Modelle bleiben erhalten (Ansage oben).
+    # Der alte Code löschte mit rm -rf APP_DIR auch die Modelle trotz "bleibt".
     info "Lösche Code, behalte Modelle (${APP_DIR}/models bleibt)..."
-    rm -rf "${APP_DIR}" "${APP_DIR}/models"
+    find "${APP_DIR}" -mindepth 1 -maxdepth 1 ! -name models -exec rm -rf {} + 2>/dev/null || true
   fi
   id "${SERVICE_USER}" >/dev/null 2>&1 && userdel "${SERVICE_USER}" 2>/dev/null || true
   ok "${APP_NAME} deinstalliert. Models-Pfad: $( [ "${PURGE_DATA:-0}" = "1" ] && echo 'gelöscht' || echo "${APP_DIR}/models (falls vorhanden)")"
@@ -626,12 +721,23 @@ do_update() {
   if [ ! -d "${APP_DIR}/.git" ]; then
     die "Keine bestehende Installation gefunden (${APP_DIR}) - erst normal installieren."
   fi
+  # Vollständiger Satz wie bei der Neuinstallation: Ohne setup_gpu/setup_uv
+  # wären PYTORCH_INDEX/DEFAULT_INDEX ungesetzt (set -u-Abbruch) und ein
+  # nachträglich durchgereichtes GPU-Upgrade im Update nie erkannt worden.
+  check_prerequisites
+  install_base_packages
+  install_guest_agent
+  setup_gpu
+  setup_uv
   deploy_comfyui
   create_service_user
   install_pytorch_and_requirements
   install_manager
   setup_services
   wait_for_comfyui
+  if [ -n "${DOWNLOAD_MODEL:-}" ]; then
+    download_model
+  fi
   print_summary
 }
 
@@ -667,6 +773,12 @@ main() {
   if is_proxmox_host; then
     handle_proxmox_host
   fi
+
+  # Schreibende Modi brauchen root (Status darf auch als Nicht-root gelesen werden)
+  case "$MODE" in
+    status) ;;
+    *) [ "$(id -u)" -eq 0 ] || die "Bitte als root ausführen (install/update/uninstall). Status geht auch ohne root." ;;
+  esac
 
   case "$MODE" in
     install)   do_install ;;

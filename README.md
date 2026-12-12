@@ -78,6 +78,7 @@ CORES=12 MEMORY=32768 DISK_SIZE=128 VMID=120 NONINTERACTIVE=1 \
 
 - VM: `onboot: 1` (startet mit dem Host)
 - Service: `systemctl enable comfyui` + `Restart=always` + `After=network-online.target`
+- **Erster Boot:** Die Root-Partition wächst per First-Boot-Unit auf die volle VM-Disk-Größe (vor SSH-Start) – der erste SSH-Kontakt kann dadurch eine Minute länger dauern
 - Bei GPU: nach dem ersten Reboot `nvidia-smi` in der VM prüfen – schlägt es fehl, ist der Treiber/Das Passthrough nicht sauber durchgereicht
 
 ## 🧰 Troubleshooting
@@ -85,7 +86,8 @@ CORES=12 MEMORY=32768 DISK_SIZE=128 VMID=120 NONINTERACTIVE=1 \
 | Problem | Lösung |
 |---|---|
 | Install-Script bricht ab | Erneut mit `--debug` ausführen (`bash -x`-Log wird komplett ausgegeben) + Log `/var/log/comfyui-install.log` bzw. `/var/log/comfyui-create-vm-<VMID>.log` |
-| `MAX n vcpus allowed per VM on this node` | Host hat weniger Threads als gewählte Cores (bei `cpu=host` Limit). Das Script begrenzt **automatisch** auf die Node-Threads (Build ≥ 2026-11-10-v2); bei älteren Läufen: `qm set <VMID> --cores $(nproc) && qm start <VMID>` |
+| `MAX n vcpus allowed per VM on this node` | Host hat weniger Threads als gewählte Cores (bei `cpu=host` Limit). Das Script begrenzt **automatisch** auf die Node-Threads (Build ≥ 2026-12-12-v2); bei älteren Läufen: `qm set <VMID> --cores $(nproc) && qm start <VMID>` |
+| In der VM ist die Platte nur ~3,5 GB groß (`df -h /`) | Die Root-Partition wächst beim **ersten Boot** automatisch auf die VM-Disk-Größe (`comfyui-grow-root.service`, Log `/var/log/comfyui-grow-root.log` in der VM). Manuell nachholen geht nicht ohne Risiko – VM einmal neu starten und Log prüfen |
 | Web-UI nicht erreichbar | `systemctl status comfyui` + `journalctl -u comfyui -e` in der VM; Firewall-Port 8188 (in der VM keine UFW aktiv, am Proxmox-Firewall-Profil prüfen) |
 | IP-Erkennung fehlgeschlagen | `qm terminal <VMID>` → `ip a`; danach install.sh direkt in der VM ausführen |
 | `nvidia-smi` fehlt in der VM | Passthrough-Konfig am Host prüfen (IOMMU!); VM-Reboot; `lspci | grep -i nvidia` in der VM |
